@@ -7,6 +7,7 @@ ucm_connectors:
       storage_backends: "/mnt/ucm-cache"
 
       asu_mode: "client"
+      asu_wait_timeout_ms: 30000
       asu_client_id: "ucm-sglang-mix"
       asu_trans_provider_backend: "fake"
       asu_fake_backend_path: "/mnt/ucm-cache/asu-fake"

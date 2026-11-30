@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -19,6 +20,10 @@ from ucm.store.factory_v1 import UcmConnectorFactoryV1
 from ucm.store.ucmstore_v1 import Task, UcmKVStoreBaseV1
 
 logger = logging.getLogger(__name__)
+
+
+class UnquiescedTransferError(RuntimeError):
+    """A native I/O failure left device access unconfirmed."""
 
 
 @dataclass(frozen=True)
@@ -809,6 +814,7 @@ class UcmDirectStoreAdapter:
         is_offload: bool,
         logical_layer: int | None = None,
         prerequisite_handle: int = 0,
+        require_quiescence: bool = False,
     ) -> list[_StoreTask]:
         tasks: list[_StoreTask] = []
         for item in prepared:
@@ -856,7 +862,12 @@ class UcmDirectStoreAdapter:
                 # started. Reap those handles before their device buffers can
                 # be reused by the caller.
                 try:
-                    self.wait(tasks)
+                    if require_quiescence:
+                        self.wait_until_quiescent(tasks)
+                    else:
+                        self.wait(tasks)
+                except UnquiescedTransferError:
+                    raise
                 except Exception:
                     logger.exception(
                         "UCM partially submitted transfer failed while draining"
@@ -879,22 +890,47 @@ class UcmDirectStoreAdapter:
         prepared: dict[int, list[_PreparedStoreTransfer]],
         logical_layer: int,
         prerequisite_handle: int = 0,
+        *,
+        require_quiescence: bool = False,
     ) -> list[_StoreTask]:
         return self._submit_prepared(
             prepared.get(logical_layer, []),
             is_offload=False,
             logical_layer=logical_layer,
             prerequisite_handle=prerequisite_handle,
+            require_quiescence=require_quiescence,
         )
 
     def submit_offload(
-        self, transfers: list[UcmLayerTransfer], prerequisite_handle: int = 0
+        self,
+        transfers: list[UcmLayerTransfer],
+        prerequisite_handle: int = 0,
+        *,
+        require_quiescence: bool = False,
     ) -> list[_StoreTask]:
         return self._submit_prepared(
             self._prepare_transfers(transfers, is_offload=True),
             is_offload=True,
             prerequisite_handle=prerequisite_handle,
+            require_quiescence=require_quiescence,
         )
+
+    def wait_until_quiescent(self, tasks: list[_StoreTask]) -> None:
+        """Consume every task exactly once even when one task fails."""
+        failure = None
+        for task in tasks:
+            try:
+                while not self.check(task):
+                    time.sleep(0.001)
+            except Exception:
+                # Wait still owns the handle and can confirm completion.
+                logger.exception("UCM Check failed before draining a transfer")
+            try:
+                self.wait([task])
+            except Exception as error:  # noqa: BLE001 - finish draining remaining handles
+                failure = error
+        if failure is not None:
+            raise UnquiescedTransferError("UCM I/O quiescence is unknown") from failure
 
     def wait(self, tasks: list[_StoreTask]) -> None:
         # Wait consumes task handles; do not Check them again after this call.

@@ -20,6 +20,7 @@ class LoadWorkerTest(unittest.TestCase):
         supports_prerequisite=False,
         handle=42,
         prefetch=False,
+        track_pd_writes=False,
         cancelled=False,
     ):
         events = []
@@ -29,6 +30,7 @@ class LoadWorkerTest(unittest.TestCase):
         obj.num_layers = 4
         obj._tp_rank = 0
         obj._dp_rank = obj._attn_dp_rank = 0
+        obj.track_pd_writes = track_pd_writes
         obj._requires_load_finish = True
         obj._load_queue = queue.Queue()
         obj._load_results = {
@@ -42,7 +44,8 @@ class LoadWorkerTest(unittest.TestCase):
             fail=lambda batch, error: events.append(("fail", str(error))),
         )
 
-        def submit(prepared, layer, prerequisite_handle=0):
+        def submit(prepared, layer, prerequisite_handle=0, *, require_quiescence=False):
+            self.assertEqual(require_quiescence, prefetch and track_pd_writes)
             self.assertIn(("indices_ready", None), events)
             if forward_event:
                 if supports_prerequisite and handle:
@@ -72,12 +75,20 @@ class LoadWorkerTest(unittest.TestCase):
                 if layer == fail_wait:
                     raise RuntimeError("wait failed")
 
+        def wait_until_quiescent(tasks):
+            events.append(("strict_wait", len(tasks)))
+            try:
+                wait(tasks)
+            except RuntimeError as error:
+                raise linker_module.UnquiescedTransferError(str(error)) from error
+
         obj.adapter = types.SimpleNamespace(
             supports_transfer_prerequisite=supports_prerequisite,
             prepare_load=lambda transfers: transfers,
             submit_prepared_load_layer=submit,
             check=check,
             wait=wait,
+            wait_until_quiescent=wait_until_quiescent,
         )
         ready_events = [
             types.SimpleNamespace(
@@ -93,11 +104,16 @@ class LoadWorkerTest(unittest.TestCase):
             )
         if prefetch:
             future = Future()
-            future.add_done_callback(
-                lambda f: events.append(
-                    ("result", "cancelled" if f.cancelled() else f.result())
-                )
-            )
+
+            def record_result(completed):
+                if completed.cancelled():
+                    events.append(("result", "cancelled"))
+                elif completed.exception() is not None:
+                    events.append(("error", completed.exception()))
+                else:
+                    events.append(("result", completed.result()))
+
+            future.add_done_callback(record_result)
             if cancelled:
                 future.cancel()
             obj._load_queue.put(
@@ -124,6 +140,20 @@ class LoadWorkerTest(unittest.TestCase):
                 events = self.run_worker(prefetch=True, **failure)
                 self.assertEqual(events[-1], ("result", False))
                 self.assertFalse(any(e[0] in ("complete", "fail") for e in events))
+
+    def test_pd_prefetch_preserves_unquiesced_error_during_drain(self):
+        for fail_submit, layer_count in ((None, 4), (2, 2)):
+            with self.subTest(fail_submit=fail_submit):
+                events = self.run_worker(
+                    prefetch=True,
+                    track_pd_writes=True,
+                    fail_wait=1,
+                    fail_submit=fail_submit,
+                )
+                self.assertEqual(events.count(("strict_wait", 1)), layer_count)
+                label, error = events[-1]
+                self.assertEqual(label, "error")
+                self.assertIsInstance(error, linker_module.UnquiescedTransferError)
 
     def test_cancelled_prefetch_never_touches_device(self):
         events = self.run_worker(prefetch=True, cancelled=True)
@@ -244,7 +274,7 @@ class LoadWorkerTest(unittest.TestCase):
             obj.start_layer_wise_loading()
             self.assertTrue(obj.offload([types.SimpleNamespace(keys=("a",))]))
         self.assertIs(obj._load_queue.get()[2], ready_events)
-        self.assertIs(obj._offload_queue.get()[1], ready_events)
+        self.assertIs(obj._offload_queue.get().events, ready_events)
         self.assertEqual(streams, [obj.forward_stream, obj.forward_stream])
 
     def test_legacy_transfer_ready_without_forward_stream(self):

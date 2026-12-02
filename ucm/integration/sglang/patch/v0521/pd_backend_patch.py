@@ -9,6 +9,7 @@ def apply():
     from sglang.srt.arg_groups import choices
     from sglang.srt.disaggregation import decode, prefill, utils
     from sglang.srt.disaggregation.base import KVPoll
+    from sglang.srt.disaggregation.utils import DisaggregationMode
     from sglang.srt.managers import disagg_service
     from sglang.srt.runtime_context import get_disagg, get_memory
 
@@ -73,17 +74,24 @@ def apply():
                 or memory.disable_radix_cache
             ):
                 raise ValueError("UCM PD requires the external linker and radix cache")
-            if disagg.disaggregation_mode == "decode" and (
+            is_decode = disagg.disaggregation_mode == DisaggregationMode.DECODE
+            if is_decode and (
                 not disagg.disaggregation_decode_enable_radix_cache
-                or queue.scheduler.enable_decode_hicache
+                or memory.enable_hierarchical_cache
+                or disagg.disaggregation_decode_retraction_backup == "host_pool"
                 or queue.scheduler.enable_hisparse
             ):
                 raise ValueError("UCM PD Decode requires the device radix cache")
             token = constructing_queue.set(queue)
             try:
-                return original(queue)
+                manager = original(queue)
             finally:
                 constructing_queue.reset(token)
+            if is_decode:
+                enabled = manager.linker.decode_prefetch
+                queue.scheduler.enable_decode_linker_prefetch = enabled
+                queue.scheduler.enable_decode_hicache = enabled
+            return manager
 
         return init_kv_manager
 

@@ -56,8 +56,15 @@ def apply() -> None:
     server_args_patch.apply()
     registry_patch.apply()
     if normalize_sglang_release(version) == "0.5.21":
-        from . import decode_prefetch_patch, pd_backend_patch
+        from . import (
+            decode_linker_prefetch_patch,
+            decode_prefetch_patch,
+            linker_prefetch_patch,
+            pd_backend_patch,
+        )
 
+        linker_prefetch_patch.apply()
         pd_backend_patch.apply()
         decode_prefetch_patch.apply()
+        decode_linker_prefetch_patch.apply()
     logger.info("Applied UCM SGLang dynamic linker patch for %s.", version)

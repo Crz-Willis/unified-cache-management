@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import json
 import logging
+import os
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -103,9 +104,22 @@ class UcmKVManager(CommonKVManager):
             raise ValueError("UCM PD requires store_pipeline=ASU")
         if args.num_draft_entries:
             raise ValueError("UCM PD cannot hand off separately allocated draft KV")
+        previous_track_pd_writes = getattr(self.linker, "track_pd_writes", None)
         self.linker.track_pd_writes = True
         args.tree_cache._ucm_pd_manager = self
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
+        logger.info(
+            "UCM_PD_TRACE event=manager_init mono_ns=%d pid=%d linker=%#x role=%s "
+            "cp_rank=%d attn_tp_rank=%d previous_track_pd_writes=%s track_pd_writes=%s",
+            time.monotonic_ns(),
+            os.getpid(),
+            id(self.linker),
+            disaggregation_mode,
+            self.attn_cp_rank,
+            self.attn_tp_rank,
+            previous_track_pd_writes,
+            self.linker.track_pd_writes,
+        )
         if (
             self.pp_size != 1
             or self.dcp_size != 1
@@ -507,6 +521,19 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
         phase = "PC full-page confirmation"
         chunk = len(state.chunks)
         try:
+            logger.info(
+                "UCM_PD_TRACE event=sender_wait mono_ns=%d pid=%d linker=%#x cp_rank=%d "
+                "attn_tp_rank=%d track_pd_writes=%s room=%d chunk=%d sample=%s",
+                time.monotonic_ns(),
+                os.getpid(),
+                id(mgr.linker),
+                mgr.attn_cp_rank,
+                mgr.attn_tp_rank,
+                getattr(mgr.linker, "track_pd_writes", None),
+                room,
+                chunk,
+                [key[:12] for key in keys[:2]],
+            )
             full = mgr.linker.wait_pc_keys(keys)
             tail = None
             if has_tail:

@@ -8,6 +8,7 @@ layer-ready and completion queues. Store setup and I/O stay in the adapter.
 from __future__ import annotations
 
 import hashlib
+import os
 import threading
 import time
 from collections import OrderedDict, deque
@@ -995,6 +996,21 @@ class UcmDirectLinker(UnifiedCacheLinker):
             )
         return selected
 
+    def _log_pc_write_trace(self, event: str, **details: object) -> None:
+        identity = getattr(getattr(self, "adapter", None), "_identity", {})
+        logger.info(
+            "UCM_PD_TRACE event=%s mono_ns=%d pid=%d linker=%#x cp_rank=%s "
+            "cache_tp_rank=%d track_pd_writes=%s %s",
+            event,
+            time.monotonic_ns(),
+            os.getpid(),
+            id(self),
+            identity.get("attn_cp_rank"),
+            self._tp_rank,
+            self.track_pd_writes,
+            " ".join(f"{name}={value}" for name, value in details.items()),
+        )
+
     def offload(
         self, transfers: list[PoolTransfer], session_id: str | None = None
     ) -> bool:
@@ -1008,20 +1024,28 @@ class UcmDirectLinker(UnifiedCacheLinker):
         selected = self._partition_offload(expanded)
         if not selected:
             # Empty ranks still occupy their position in the node-result FIFO.
+            self._log_pc_write_trace("offload_enqueue", selected_kv=0, tracked_keys=0)
             self._offload_queue.put(_OffloadWork([], []))
             return True
         ready_events = self._record_transfer_events()
-        keys = ()
-        if self.track_pd_writes:
-            keys = tuple(
-                key
-                for transfer in selected
-                if transfer.name == PoolName.KV
-                for key in transfer.keys
-            )
+        kv_keys = tuple(
+            key
+            for transfer in selected
+            if (name := getattr(transfer, "name", None)) is not None
+            and name == PoolName.KV
+            for key in transfer.keys
+        )
+        keys = kv_keys if self.track_pd_writes else ()
+        if keys:
             with self._pc_lock:
                 for key in keys:
                     self._inflight_pc_keys.setdefault(key, Future())
+        self._log_pc_write_trace(
+            "offload_enqueue",
+            selected_kv=len(kv_keys),
+            tracked_keys=len(keys),
+            sample=[key[:12] for key in kv_keys[:2]],
+        )
         self._offload_queue.put(_OffloadWork(selected, ready_events, pc_keys=keys))
         return True
 
@@ -1034,10 +1058,28 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 key for key in page_hashes if key not in self._inflight_pc_keys
             ]
         pending.discard(None)
+        self._log_pc_write_trace(
+            "wait_snapshot",
+            required=len(page_hashes),
+            tracked_keys=len(page_hashes) - len(committed),
+            lookup_keys=len(committed),
+            sample=[key[:12] for key in committed[:2]],
+        )
         if committed:
             transfers = self._expand([PoolTransfer(PoolName.KV, keys=committed)])
             probes = self._page_transfers(transfers, for_io=False)
             hits = self.adapter.lookup(probes, committed) if probes else []
+            hit_pages = hits[-1] if hits else 0
+            self._log_pc_write_trace(
+                "lookup_result",
+                lookup_keys=len(committed),
+                hit_pages=hit_pages,
+                unconfirmed_key=(
+                    committed[hit_pages][:12]
+                    if 0 <= hit_pages < len(committed)
+                    else None
+                ),
+            )
             if not hits or hits[-1] != len(committed):
                 result.set_result(False)
                 return result
@@ -1111,9 +1153,11 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         result=False,
                         future=task.future,
                         pc_keys=task.pc_keys,
-                        error=error
-                        if isinstance(error, UnquiescedTransferError)
-                        else None,
+                        error=(
+                            error
+                            if isinstance(error, UnquiescedTransferError)
+                            else None
+                        ),
                     )
                 )
                 return

@@ -109,6 +109,19 @@ def apply():
 
     prefill.PrefillBootstrapQueue.create_sender = create_sender
 
+    mixin = prefill.SchedulerDisaggregationPrefillMixin
+    original_cache_prefill = mixin.cache_unfinished_disagg_prefill
+
+    @wraps(original_cache_prefill)
+    def cache_unfinished_disagg_prefill(scheduler, req, *, chunked=False):
+        if chunked and isinstance(req.disagg_kv_sender, UcmKVSender):
+            # UCM sends full pages from the store. Enqueue the normal radix
+            # write-through before sending this chunk, even during prefill.
+            chunked = False
+        return original_cache_prefill(scheduler, req, chunked=chunked)
+
+    mixin.cache_unfinished_disagg_prefill = cache_unfinished_disagg_prefill
+
     def wrap_prefill_retirement(original):
         @wraps(original)
         def retire(scheduler, req):
@@ -120,7 +133,6 @@ def apply():
 
         return retire
 
-    mixin = prefill.SchedulerDisaggregationPrefillMixin
     for name in (
         "release_aborted_prefill_waiting_req",
         "_retire_aborted_prefill_result",

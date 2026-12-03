@@ -63,12 +63,20 @@ class _PrefillRoom:
     published: int = 0
     aborted: bool = False
 
+    def cancel_handoff(self):
+        self.aborted = True
+        for chunk in self.chunks:
+            # The linker still owns the PC writes, which can serve other rooms.
+            chunk.full = None
+            if chunk.tail is not None:
+                chunk.tail.cancel()
+
 
 @dataclass
 class _OffloadChunk:
     start: int
     keys: list[str]
-    futures: tuple[Future, ...]
+    full: Future | None
     tail: Future | None
     last: bool
     aux_index: int | None
@@ -173,7 +181,7 @@ class UcmKVManager(CommonKVManager):
 
     def _handle_prefill(self, kind, room, message):
         if kind == b"ABORT":
-            self.abort_prefill(room, "Decode aborted UCM PD")
+            self.abort_prefill(room, message.get("reason") or "Decode aborted UCM PD")
             return
         if kind != b"HANDSHAKE":
             return
@@ -196,12 +204,12 @@ class UcmKVManager(CommonKVManager):
 
     def _handle_decode(self, kind, room, message, aux):
         state = self.decode_rooms.get(room)
-        if state is None or state.aborted:
+        if state is None:
             return
         if kind == b"ABORT":
-            self.abort_decode(room, message["reason"])
+            self.abort_decode(room, message.get("reason") or "Prefill aborted UCM PD")
             return
-        if kind not in (b"KV_CHUNK_READY", b"KV_DONE"):
+        if state.aborted or kind not in (b"KV_CHUNK_READY", b"KV_DONE"):
             return
         chunk, start, keys = message["chunk"], message["start"], message["keys"]
         if chunk in state.chunks:
@@ -223,9 +231,18 @@ class UcmKVManager(CommonKVManager):
                 device_indices=state.slots[start:end].reshape(-1),
                 keys=keys,
             )
-            future = self.linker.prefetch([transfer], ready_events=state.events)
-            if future is None:
-                raise RuntimeError("UCM PD read was not queued")
+            try:
+                future = self.linker.prefetch([transfer], ready_events=state.events)
+                if future is None:
+                    raise RuntimeError("read was not queued")
+            except Exception as error:
+                reason = (
+                    f"UCM PD Decode shared-store read submission failed "
+                    f"room={room} chunk={chunk}: {error}"
+                )
+                logger.exception("%s", reason)
+                self.abort_decode(room, reason)
+                return
         else:
             future = Future()
             future.set_result(True)
@@ -272,15 +289,23 @@ class UcmKVManager(CommonKVManager):
             self.update_status(room, KVPoll.WaitingForInput)
         return state
 
+    def record_failure(self, bootstrap_room: int, failure_reason: str) -> str:
+        with self.failure_lock:
+            return self.failure_records.setdefault(bootstrap_room, failure_reason)
+
     def abort_prefill(self, room, reason):
         state = self.prefill_rooms.get(room)
         if state is None or state.aborted:
             return
-        state.aborted = True
-        self.record_failure(room, reason)
-        for chunk in state.chunks:
-            if chunk.tail is not None:
-                chunk.tail.cancel()
+        if reason is not None:
+            reason = self.record_failure(room, reason)
+        else:
+            with self.failure_lock:
+                reason = self.failure_records.get(room)
+        state.cancel_handoff()
+        if reason is None:
+            # The failing rank sends its own reason; a peer only drains its room.
+            return
         for peer in state.controls | state.subscribers:
             try:
                 self._send(peer, b"ABORT", room, {"reason": reason})
@@ -305,11 +330,25 @@ class UcmKVManager(CommonKVManager):
 
         while state.published < len(state.chunks):
             chunk = state.chunks[state.published]
-            if not all(future.done() for future in chunk.futures):
-                break
+            pending = False
             try:
-                if not all(future.result() for future in chunk.futures):
-                    raise RuntimeError("UCM PD page is unavailable in shared storage")
+                for phase, future, failure in (
+                    (
+                        "PC full-page confirmation",
+                        chunk.full,
+                        "PC offload failed or a required page lookup missed",
+                    ),
+                    ("tail write", chunk.tail, "offload returned failure"),
+                ):
+                    if future is None:
+                        continue
+                    if not future.done():
+                        pending = True
+                    elif not future.result():
+                        raise RuntimeError(failure)
+                if pending:
+                    break
+                phase = "chunk publication"
                 aux = (
                     [
                         ctypes.string_at(ptr, size)
@@ -332,8 +371,12 @@ class UcmKVManager(CommonKVManager):
                         aux,
                     )
             except Exception as error:
-                logger.exception("UCM PD publication failed for room %s", room)
-                self.abort_prefill(room, str(error))
+                reason = (
+                    f"UCM PD Prefill {phase} failed "
+                    f"room={room} chunk={state.published}: {error}"
+                )
+                logger.exception("%s", reason)
+                self.abort_prefill(room, reason)
                 return self.poll_prefill(room, state)
             state.published += 1
             if chunk.last:
@@ -342,7 +385,7 @@ class UcmKVManager(CommonKVManager):
 
     def abort_decode(self, room, reason):
         state = self.decode_rooms.get(room)
-        if state is not None:
+        if state is not None and not state.aborted:
             state.aborted = True
             for future in state.chunks.values():
                 future.cancel()
@@ -354,15 +397,16 @@ class UcmKVManager(CommonKVManager):
         status = self.check_status(room)
         if state is None or state.aborted or status == KVPoll.Failed:
             return status
-        for future in state.chunks.values():
+        for chunk, future in state.chunks.items():
             if not future.done():
                 continue
             try:
                 if not future.result():
-                    raise RuntimeError("UCM PD page restoration failed")
+                    raise RuntimeError("prefetch returned failure")
             except Exception as error:
-                logger.exception("UCM PD load failed for room %s", room)
-                self.abort_decode(room, str(error))
+                reason = f"UCM PD Decode shared-store read failed room={room} chunk={chunk}: {error}"
+                logger.exception("%s", reason)
+                self.abort_decode(room, reason)
                 return KVPoll.Failed
         total = state.total_chunks
         if (
@@ -399,18 +443,21 @@ class UcmKVManager(CommonKVManager):
             for future in state.chunks.values():
                 future.cancel()
         for state in self.prefill_rooms.values():
-            for chunk in state.chunks:
-                if chunk.tail is not None:
-                    chunk.tail.cancel()
+            state.cancel_handoff()
         self._zmq_ctx.destroy(linger=0)
 
 
 class _UcmRequest:
+    _ucm_failure_reason: str | None = None
+
     def failure_exception(self):
         manager = self.kv_mgr
         self.conclude_state = KVPoll.Failed
         with manager.failure_lock:
             reason = manager.failure_records.pop(self.bootstrap_room, None)
+        if self._ucm_failure_reason is None:
+            self._ucm_failure_reason = reason
+        reason = self._ucm_failure_reason
         raise KVTransferError(
             self.bootstrap_room,
             reason or "UCM PD failed on another rank",
@@ -457,10 +504,13 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
         if len(keys) != len(kv_indices) - int(has_tail):
             mgr.abort_prefill(room, "Missing UCM PD content hashes")
             return
+        phase = "PC full-page confirmation"
+        chunk = len(state.chunks)
         try:
             full = mgr.linker.wait_pc_keys(keys)
             tail = None
             if has_tail:
+                phase = "tail write"
                 tail_key = f"pd_tmp_{room}_tail"
                 start = int(kv_indices[-1]) * page
                 slots = torch.arange(start, start + page, device=mgr.kv_args.device)
@@ -468,16 +518,16 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
                     [PoolTransfer(PoolName.KV, device_indices=slots, keys=[tail_key])]
                 )
                 if tail is None:
-                    raise RuntimeError("UCM PD tail write was not queued")
+                    raise RuntimeError("offload was not queued")
                 keys = [*keys, tail_key]
-            futures = (full,) if tail is None else (full, tail)
             state.chunks.append(
-                _OffloadChunk(indices.start, keys, futures, tail, last, self.aux_index)
+                _OffloadChunk(indices.start, keys, full, tail, last, self.aux_index)
             )
             mgr.update_status(room, KVPoll.Transferring)
         except Exception as error:
-            logger.exception("UCM PD source submission failed for room %s", room)
-            mgr.abort_prefill(room, str(error))
+            reason = f"UCM PD Prefill {phase} submission failed room={room} chunk={chunk}: {error}"
+            logger.exception("%s", reason)
+            mgr.abort_prefill(room, reason)
 
     def poll(self):
         if self.conclude_state is not None:
@@ -598,6 +648,9 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
 
     def _send_abort_notification(self, *, force_arm=False):
         mgr, room = self.kv_mgr, self.bootstrap_room
+        with mgr.failure_lock:
+            reason = mgr.failure_records.get(room)
+        reason = self._ucm_failure_reason or reason or "Decode aborted UCM PD"
         state = mgr.decode_rooms.get(room)
         if state is not None:
             state.aborted = True
@@ -605,7 +658,7 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
                 future.cancel()
         for peer in getattr(self, "_ucm_peers", ()):
             try:
-                mgr._send(peer, b"ABORT", room, {"reason": "Decode aborted UCM PD"})
+                mgr._send(peer, b"ABORT", room, {"reason": reason})
             except zmq.ZMQError:
                 logger.warning("Could not notify Prefill of UCM PD abort: %s", peer)
 

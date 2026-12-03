@@ -138,7 +138,7 @@ def apply():
         for i, (poller, poll) in enumerate(zip(pollers, polls, strict=True)):
             if poll == KVPoll.Failed and isinstance(poller, UcmKVSender):
                 mgr, room = poller.kv_mgr, poller.bootstrap_room
-                mgr.abort_prefill(room, "A Prefill rank failed UCM PD")
+                mgr.abort_prefill(room, reason=None)
                 state = mgr.prefill_rooms.get(room)
                 if state is not None:
                     waiting[i] = mgr.poll_prefill(room, state) == KVPoll.Transferring

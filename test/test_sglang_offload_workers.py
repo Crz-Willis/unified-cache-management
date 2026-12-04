@@ -144,6 +144,24 @@ class OffloadWorkerTest(unittest.TestCase):
         self.assertTrue(waiting.result(timeout=2))
         self.assertTrue(self.obj._offload_results.get(timeout=2))
 
+    def test_prefill_pc_wait_error_propagates_before_radix_unlock(self):
+        self.obj.protect_pc_write_sources = True
+        self.obj._inflight_pc_keys["A"] = Future()
+        waiting = self.obj.wait_pc_keys(["A"])
+        self.wait_fail.add("A")
+        self.complete["A"].set()
+        with self.assertLogs(linker_module.logger, level="ERROR"):
+            self.obj._offload_queue.put(
+                linker_module._OffloadWork(
+                    ["A"], [types.SimpleNamespace(synchronize=lambda: None)], pc_keys=("A",)
+                )
+            )
+            with self.assertRaises(linker_module.UnquiescedTransferError):
+                waiting.result(timeout=2)
+        self.obj._offload_queue.join()
+        with self.assertRaises(linker_module.UnquiescedTransferError):
+            self.obj.pop_completed_offload()
+
     def test_pending_tasks_do_not_block_new_submissions(self):
         self.enqueue("A")
         self.enqueue("B")

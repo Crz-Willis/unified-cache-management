@@ -130,6 +130,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
     """
 
     track_pd_writes = False
+    protect_pc_write_sources = False
 
     def __init__(
         self,
@@ -177,7 +178,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._offload_queue: Queue[_OffloadWork | None] = Queue()
         self._pc_lock = threading.Lock()
         self._inflight_pc_keys: dict[str, Future[bool]] = {}
-        self._offload_results: Queue[bool] = Queue()
+        self._offload_results: Queue[bool | UnquiescedTransferError] = Queue()
         self._lookup_progress: OrderedDict[str, _LookupProgress] = OrderedDict()
 
         self._tp_rank = 0
@@ -1089,6 +1090,11 @@ class UcmDirectLinker(UnifiedCacheLinker):
         def complete(_=None):
             with lock:
                 if not result.done() and all(future.done() for future in pending):
+                    for future in pending:
+                        error = future.exception()
+                        if error is not None:
+                            result.set_exception(error)
+                            return
                     result.set_result(all(future.result() for future in pending))
 
         for future in pending:
@@ -1134,7 +1140,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
             try:
                 prerequisite_handle = self._wait_transfer_events(ready_events)
                 transfers = self._page_transfers(expanded, for_io=True)
-                quiescence = {"require_quiescence": True} if task.future else {}
+                protect_source = task.future is not None or self.protect_pc_write_sources
+                quiescence = {"require_quiescence": True} if protect_source else {}
                 tasks = self.adapter.submit_offload(
                     transfers, prerequisite_handle=prerequisite_handle, **quiescence
                 )
@@ -1225,8 +1232,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                             pending.sequence,
                         )
                         pending.result = False
-                        if pending.future is not None:
+                        if pending.future is not None or self.protect_pc_write_sources:
                             pending.error = UnquiescedTransferError(str(error))
+                            pending.error.__cause__ = error
                     pending.tasks = []
                     pending.transfers = []
                     pending.ready_events = []
@@ -1242,9 +1250,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         ]
                     for receipt in receipts:
                         if receipt is not None:
-                            receipt.set_result(pending.result)
+                            _complete_transfer_future(receipt, pending.result, pending.error)
                 if pending.future is None:
-                    self._offload_results.put(pending.result)
+                    self._offload_results.put(pending.error or pending.result)
                 else:
                     _complete_transfer_future(
                         pending.future, pending.result, pending.error
@@ -1257,7 +1265,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
         return self._offload_results.qsize()
 
     def pop_completed_offload(self) -> bool:
-        return self._offload_results.get_nowait()
+        result = self._offload_results.get_nowait()
+        if isinstance(result, UnquiescedTransferError):
+            # Fail the scheduler before its radix cache consumes this completion
+            # and releases the source node. Wait has already consumed the handles.
+            raise result
+        return result
 
     @staticmethod
     def _drain(queue: Queue) -> None:

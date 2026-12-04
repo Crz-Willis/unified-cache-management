@@ -106,6 +106,9 @@ class UcmKVManager(CommonKVManager):
             raise ValueError("UCM PD cannot hand off separately allocated draft KV")
         previous_track_pd_writes = getattr(self.linker, "track_pd_writes", None)
         self.linker.track_pd_writes = True
+        self.linker.protect_pc_write_sources = (
+            disaggregation_mode == DisaggregationMode.PREFILL
+        )
         args.tree_cache._ucm_pd_manager = self
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         logger.info(
@@ -336,9 +339,11 @@ class UcmKVManager(CommonKVManager):
                     and not chunk.tail.cancelled()
                     and isinstance(chunk.tail.exception(), UnquiescedTransferError)
                 ):
-                    # The native task was consumed and no longer proves the
-                    # source is safe to reuse. Keep the request's slots pinned.
-                    return KVPoll.Transferring
+                    # Wait consumed the handles. Fail the scheduler before
+                    # the request can return its source slots to the allocator.
+                    raise UnquiescedTransferError(
+                        f"UCM PD tail source is unsafe to release room={room}"
+                    ) from chunk.tail.exception()
             self.update_status(room, KVPoll.Failed)
             return KVPoll.Failed
 

@@ -103,3 +103,13 @@ class UcmPDTest(unittest.TestCase):
         self.assertFalse(mgr.is_abort_release_safe(room, 0))
         running.set_exception(pd.UnquiescedTransferError("timed out"))
         self.assertFalse(mgr.is_abort_release_safe(room, 0))
+
+    def test_prefill_tail_unknown_io_fails_without_releasing_source(self):
+        mgr, room = self.manager, self.room
+        tail = Future()
+        tail.set_exception(pd.UnquiescedTransferError("timed out"))
+        chunk = pd._OffloadChunk(0, ["tail"], None, tail, True, 0)
+        state = pd._PrefillRoom(chunks=[chunk], aborted=True)
+        with self.assertRaisesRegex(pd.UnquiescedTransferError, "unsafe to release"):
+            mgr.poll_prefill(room, state)
+        self.assertNotEqual(mgr.check_status(room), poll.Failed)

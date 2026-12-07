@@ -2,17 +2,22 @@
 # Launch only the prefill worker for a UCM or Mooncake PD deployment.
 set -euo pipefail
 
-host=${SGLANG_HOST_IP:-141.111.65.134}
+# Avoid routing cluster IPs through an HTTP proxy.
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+
+host=${SGLANG_HOST_IP:-141.111.65.132}
 port=${PORT:-30002}
-model_path=${MODEL_PATH:-/home/models/GLM-5-FP8}
+model_path=${MODEL_PATH:-/home/models/GLM-5.2-W4AFP8}
+model_path=${model_path%/}
 log_dir=${LOG_DIR:-/home/cwc/LOG/layer_split}
 python_bin=${PYTHON_BIN:-python}
 script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ucm_config_file=${UCM_CONFIG_FILE:-"$script_dir/ucm_asu.yaml"}
 
-# The single-node PD launcher passes the prefill worker's GPU placement here.
+# The single-node / dual-node PD launcher passes GPU placement here.
 tp_size=${TP_SIZE:-8}
 attn_cp_size=${ATTN_CP_SIZE:-$tp_size}
+mem_fraction=${MEM_FRACTION_STATIC:-0.85}
 log_file=${LOG_FILE:-}  # "-" disables the tee and writes to stdout only.
 transfer_backend=${DISAGGREGATION_TRANSFER_BACKEND:-ucm}
 ucm_linker=${UCM_LINKER:-UcmLayerWiseLinker}
@@ -37,6 +42,7 @@ placement_args=()
 [[ -n ${DIST_INIT_ADDR:-} ]] && placement_args+=(--dist-init-addr "$DIST_INIT_ADDR")
 [[ -n ${CONTEXT_LENGTH:-} ]] && placement_args+=(--context-length "$CONTEXT_LENGTH")
 [[ -n ${KV_CACHE_DTYPE:-} ]] && placement_args+=(--kv-cache-dtype "$KV_CACHE_DTYPE")
+[[ -n ${MODEL_LOADER_EXTRA_CONFIG:-} ]] && placement_args+=(--model-loader-extra-config "$MODEL_LOADER_EXTRA_CONFIG")
 # Word-split on purpose: EXTRA_ARGS="--foo 1 --bar".
 # shellcheck disable=SC2206
 extra_args=(${EXTRA_ARGS:-})
@@ -48,6 +54,7 @@ fi
 
 export SGLANG_HOST_IP="$host"
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export ENABLE_UCM_PATCH=1
 export SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD=0
 export SGLANG_HEALTH_CHECK_TIMEOUT=600
@@ -85,7 +92,7 @@ launch_cmd=("$python_bin" -m sglang.launch_server \
   --attn-cp-size "$attn_cp_size" \
   --enable-prefill-cp \
   --cp-strategy interleave \
-  --mem-fraction-static 0.85 \
+  --mem-fraction-static "$mem_fraction" \
   --moe-a2a-backend none \
   --deepep-mode normal \
   --enable-metrics-for-all-schedulers \

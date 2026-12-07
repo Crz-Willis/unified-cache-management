@@ -4,13 +4,13 @@ ucm_connectors:
     ucm_connector_config:
       store_pipeline: "ASU"
       # Use a directory writable by the SGLang workers.
-      storage_backends: "/mnt/ucm-cache"
+      storage_backends: "/home/cwc/data"
 
       asu_mode: "client"
       asu_wait_timeout_ms: 30000
       asu_client_id: "ucm-sglang-mix"
       asu_trans_provider_backend: "fake"
-      asu_fake_backend_path: "/mnt/ucm-cache/asu-fake"
+      asu_fake_backend_path: "/home/cwc/data/asu-fake"
       asu_fake_backend_complete_immediately: false
       asu_ids: [1]
       kv_ns_ids: [100]

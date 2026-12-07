@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 
-def apply() -> None:
+def apply(*, dsa_layer_split_only: bool = False) -> None:
     """Patch SGLang v0.5.20's private unified-cache factory."""
     from sglang.srt.mem_cache import registry
 
@@ -17,6 +17,31 @@ def apply() -> None:
         from sglang.srt.mem_cache.unified_cache.components import ComponentType
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
         from sglang.srt.runtime_context import get_disagg, get_memory
+
+        if dsa_layer_split_only:
+            from sglang.srt.runtime_context import get_parallel
+
+            memory = get_memory()
+            if (
+                not memory.enable_unified_cache_external_linker
+                or memory.unified_cache_external_linker_backend != "dynamic"
+            ):
+                return original(ctx, server_args, params)
+            if (
+                not get_parallel().enable_dsa_cache_layer_split
+                or get_disagg().disaggregation_mode != "prefill"
+                or ctx.enable_hierarchical_cache
+                or ctx.is_hybrid_swa
+                or ctx.is_hybrid_ssm
+                or not getattr(
+                    params.token_to_kv_pool_allocator.get_kvcache(),
+                    "layer_shard_enabled",
+                    False,
+                )
+            ):
+                raise ValueError(
+                    "UCM DSA layer split requires a split DSA PD prefill pool."
+                )
 
         if get_disagg().disaggregation_decode_retraction_backup == "host_pool":
             if ctx.is_hybrid_ssm:
@@ -111,6 +136,11 @@ def apply() -> None:
 
                 if isinstance(linker, UcmLayerWiseLinker):
                     layerwise_put_patch.bind(cache, ctx.tp_worker, linker)
+            if getattr(linker, "_owned_layers", None) is not None:
+                from ucm.integration.sglang.dsa_layer_split import bind_worker
+
+                # Wrap the worker forward after any layerwise PUT hooks are installed.
+                bind_worker(ctx.tp_worker, counter)
         return cache
 
     create_unified_radix_cache._ucm_patched = True

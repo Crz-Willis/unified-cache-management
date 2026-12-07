@@ -11,17 +11,17 @@ logger = init_logger(__name__)
 EXPECTED_VERSION = "0.5.20"
 
 
-def apply() -> None:
+def apply(*, dsa_layer_split_only: bool = False) -> None:
     import importlib.metadata
 
     version = importlib.metadata.version("sglang")
-    if patch_package_for(version) != "v0520":
+    if not dsa_layer_split_only and patch_package_for(version) != "v0520":
         raise RuntimeError(
             f"SGLang version mismatch: expected {EXPECTED_VERSION}, got {version}."
         )
     from . import server_args_patch
 
-    server_args_patch.apply(allow_legacy_ucm=True)
+    server_args_patch.apply(allow_legacy_ucm=not dsa_layer_split_only)
     # The 0.5.20 linker module predates LayerWiseLoadCounter. Backport the
     # public API used by later compatible SGLang releases before UCM linkers
     # are imported.
@@ -35,5 +35,5 @@ def apply() -> None:
     registry_patch = importlib.import_module(
         "ucm.integration.sglang.patch.v0520.registry_patch"
     )
-    registry_patch.apply()
-    logger.info("Applied UCM SGLang linker patch for %s.", EXPECTED_VERSION)
+    registry_patch.apply(dsa_layer_split_only=dsa_layer_split_only)
+    logger.info("Applied UCM SGLang linker patch for %s.", version)

@@ -136,7 +136,9 @@ def test_load_resolution_failure_preserves_exception(linker, caplog):
         {"fail_check": 0},
     ],
 )
-def test_load_only_logs_failures_after_cleanup(monkeypatch, caplog, failure):
+def test_load_logs_completion_path_once_and_reports_failures(
+    monkeypatch, caplog, failure
+):
     caplog.set_level(logging.DEBUG, logger=linker_module.logger.name)
     clock = Mock(side_effect=AssertionError("load logging must not read clock"))
     monkeypatch.setattr(
@@ -148,7 +150,10 @@ def test_load_only_logs_failures_after_cleanup(monkeypatch, caplog, failure):
     success = not failure
     assert events[-1] == ("result", success)
     clock.assert_not_called()
-    assert len(caplog.records) == (0 if success else 1)
+    assert len(caplog.records) == (1 if success else 2)
+    path = caplog.records[0]
+    assert path.levelno == logging.INFO
+    assert "op=layerwise_get completion=check_then_wait" in path.getMessage()
     if not success:
         errors = [record for record in caplog.records if record.exc_info]
         assert len(errors) == 1

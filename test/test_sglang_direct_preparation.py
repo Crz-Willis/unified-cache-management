@@ -1,6 +1,7 @@
 """Exercise Python preparation without SGLang, torch or native UCM libraries."""
 
 import array
+import hashlib
 import os
 import queue
 import sys
@@ -13,6 +14,9 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 from common.sglang_utils import adapter_module, linker_module, pipeline_module
+
+
+_DSA_POOL_NAMES = types.SimpleNamespace(KV="kv", INDEXER="indexer")
 
 
 class LayoutPreparationTest(unittest.TestCase):
@@ -121,6 +125,7 @@ class LayoutPreparationTest(unittest.TestCase):
                     linker.pool_group = types.SimpleNamespace(
                         rank_replicated=replicated
                     )
+                    linker.pools = {}
                     parallel = types.SimpleNamespace(
                         tp_size=tp_size, pp_size=pp_size, nnodes=nnodes, tp_rank=rank
                     )
@@ -145,6 +150,7 @@ class LayoutPreparationTest(unittest.TestCase):
                         patch.multiple(
                             linker_module,
                             create=True,
+                            PoolName=_DSA_POOL_NAMES,
                             get_parallel=lambda: parallel,
                             get_model=lambda: types.SimpleNamespace(model_path="model"),
                             device_module=types.SimpleNamespace(
@@ -213,11 +219,13 @@ class LayoutPreparationTest(unittest.TestCase):
         linker._tp_rank = linker._dp_rank = linker._attn_dp_rank = 0
         linker._tp_size = 1
         linker.pool_group = types.SimpleNamespace(rank_replicated=True)
+        linker.pools = {}
         params = types.SimpleNamespace(
             pp_rank=0, pp_size=1, attn_cp_rank=0, attn_cp_size=1
         )
         with (
             patch.dict(os.environ, {"UNIFIEDCACHE_CONFIG_FILE": "environment.yaml"}),
+            patch.object(linker_module, "PoolName", _DSA_POOL_NAMES, create=True),
             # Let a regression reading os.environ reach the assertions below.
             patch.object(linker_module, "os", os, create=True),
             patch.object(
@@ -774,6 +782,146 @@ class LayoutPreparationTest(unittest.TestCase):
         self.assertEqual(ids, block_ids(cp_rank=1, tp_rank=0))
         self.assertNotEqual(ids, block_ids(cp_rank=0, tp_rank=1))
         self.assertNotEqual(ids, block_ids(cp_rank=0, tp_rank=0, pp_rank=1))
+
+    def test_shared_dsa_page_uses_global_shards_for_both_put_paths_and_get(self):
+        native = types.SimpleNamespace(
+            Dump=Mock(return_value=1), Load=Mock(return_value=2)
+        )
+        store = object.__new__(pipeline_module.UcmPipelineStore)
+        store.store_ = native
+        store.lookup_on_prefix = Mock(return_value=1)
+        factory = Mock(return_value=store)
+        config = {
+            "store_pipeline": "ASU",
+            "asu_config_path": "asu.conf",
+            "storage_backends": "cache",
+        }
+
+        def build_adapter(_, identity):
+            return adapter_module.UcmDirectStoreAdapter(
+                connector_name="UcmPipelineStore",
+                module_path=None,
+                store_config=config,
+                identity=identity,
+            )
+
+        adapters, transfers = [], []
+        with (
+            patch.dict(sys.modules, {"ucm.store.pipeline.connector": pipeline_module}),
+            patch.object(Path, "mkdir"),
+            patch.object(
+                adapter_module,
+                "UcmConnectorFactoryV1",
+                types.SimpleNamespace(create_connector=factory),
+                create=True,
+            ),
+            patch.object(
+                adapter_module.UcmDirectStoreAdapter, "from_config", build_adapter
+            ),
+            patch.multiple(
+                linker_module,
+                create=True,
+                PoolName=_DSA_POOL_NAMES,
+                get_parallel=lambda: types.SimpleNamespace(
+                    tp_size=2, pp_size=1, nnodes=1
+                ),
+                get_model=lambda: types.SimpleNamespace(model_path="model"),
+                device_module=types.SimpleNamespace(current_device=lambda: 0),
+            ),
+        ):
+            for rank, owned in [(0, (0,)), (1, (1, 2, 3)), (1, None)]:
+                layers = owned if owned is not None else (0, 1, 2, 3)
+                group = f"kv_24x{len(layers)}"
+                linker = object.__new__(linker_module.UcmDirectLinker)
+                linker._tp_rank = linker._dp_rank = linker._attn_dp_rank = 0
+                linker._tp_size = 1
+                linker._owned_layers = owned
+                linker.num_layers = 4
+                linker.page_size = 64
+                linker.pool_group = types.SimpleNamespace(rank_replicated=True)
+                linker.pools = {
+                    linker_module.PoolName.KV: None,
+                    linker_module.PoolName.INDEXER: None,
+                }
+                linker._bundles = [
+                    types.SimpleNamespace(
+                        layers=layers, tensor_size_list=(8, 16), shard_size=24
+                    )
+                ]
+                params = types.SimpleNamespace(
+                    pp_rank=0, pp_size=1, attn_cp_rank=rank, attn_cp_size=2
+                )
+                adapter = linker._create_adapter(params, {})
+                adapters.append(adapter)
+                adapter.register_device_pools(
+                    [
+                        adapter_module.UcmPoolMetadata(
+                            name=f"{group}:{pool}",
+                            pool_name=pool,
+                            source_pool="kv",
+                            store_group=group,
+                            page_size=64,
+                            layer_schemas=tuple(
+                                (layer, ((size, 0),)) for layer in layers
+                            ),
+                            device_buffers=((100 + size, 4096),),
+                        )
+                        for pool, size in (("indexer", 8), ("kv", 16))
+                    ]
+                )
+                transfer = adapter_module.UcmLayerTransfer(
+                    group,
+                    "kv",
+                    ("indexer", "kv"),
+                    layers,
+                    24,
+                    (8, 16),
+                    ("a", "b"),
+                    np.arange(1, len(layers) * 4 + 1, dtype=np.uint64).reshape(
+                        -1, 2, 2
+                    ),
+                    ((8, 0), (16, 0)) * len(layers),
+                )
+                transfers.append(transfer)
+                self.assertEqual(adapter.lookup([transfer], ["a", "b"]), [1, 2])
+                adapter.submit_offload([transfer])
+                _, indexes, _, _ = native.Dump.call_args.args
+                np.testing.assert_array_equal(indexes, np.repeat(layers, 2))
+
+            lookup_ids = [
+                call.args[0] for call in store.lookup_on_prefix.call_args_list
+            ]
+            model_hash = hashlib.sha256(b"model").hexdigest()[:16]
+            expected_ids = [
+                hashlib.md5(f"model-{model_hash}_pp0|kv_24x4|{key}".encode()).digest()
+                for key in ("a", "b")
+            ]
+            self.assertEqual(lookup_ids, [expected_ids] * 3)
+            for call in factory.call_args_list:
+                store_config = call.args[1]
+                self.assertEqual(store_config["block_size"], 4 * 24)
+                self.assertEqual(store_config["asu_config_path"], "asu.conf")
+
+            adapter, transfer = adapters[1], transfers[1]
+            lazy = replace(
+                transfer,
+                addresses=None,
+                address_builder=lambda row: transfer.addresses[row],
+            )
+            put = adapter.prepare_offload([lazy])
+            tasks, error = adapter.submit_prepared_offload_layer(put, 2)
+            self.assertIsNone(error)
+            self.assertEqual(len(tasks), 1)
+            _, indexes, rows, _ = native.Dump.call_args.args
+            np.testing.assert_array_equal(indexes, [2, 2])
+            np.testing.assert_array_equal(rows, transfer.addresses[1])
+
+            get = adapter.prepare_load([lazy])
+            self.assertEqual(set(get), {1, 2, 3})
+            adapter.submit_prepared_load_layer(get, 3)
+            _, indexes, rows, _, _ = native.Load.call_args.args
+            np.testing.assert_array_equal(indexes, [3, 3])
+            np.testing.assert_array_equal(rows, transfer.addresses[2])
 
     def test_custom_pipeline_stores_keep_their_public_methods(self):
         calls, dumped = [], []

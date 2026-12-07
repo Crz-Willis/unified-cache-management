@@ -4,9 +4,10 @@ import queue
 import types
 import unittest
 from concurrent.futures import Future
-from unittest.mock import patch
+from functools import wraps
+from unittest.mock import Mock, patch
 
-from common.sglang_utils import linker_module
+from common.sglang_utils import linker_module, load_source
 
 
 class LoadWorkerTest(unittest.TestCase):
@@ -22,12 +23,17 @@ class LoadWorkerTest(unittest.TestCase):
         prefetch=False,
         track_pd_writes=False,
         cancelled=False,
+        owned_layers=None,
     ):
         events = []
         submitted = []
         reaped = set()
         obj = object.__new__(linker_module.UcmDirectLinker)
         obj.num_layers = 4
+        obj._owned_layers = owned_layers
+        obj._report_layer_split_failure = lambda error: events.append(
+            ("fatal", str(error))
+        )
         obj._tp_rank = 0
         obj._dp_rank = obj._attn_dp_rank = 0
         obj.track_pd_writes = track_pd_writes
@@ -42,9 +48,17 @@ class LoadWorkerTest(unittest.TestCase):
         obj.layer_done_counter = types.SimpleNamespace(
             complete=lambda batch, layer: events.append(("complete", layer)),
             fail=lambda batch, error: events.append(("fail", str(error))),
+            load_finished=lambda batch: None,
         )
 
-        def submit(prepared, layer, prerequisite_handle=0, *, require_quiescence=False):
+        def submit(
+            prepared,
+            layer,
+            prerequisite_handle=0,
+            *,
+            require_quiescence=False,
+            on_submit_error=None,
+        ):
             self.assertEqual(require_quiescence, prefetch and track_pd_writes)
             self.assertIn(("indices_ready", None), events)
             if forward_event:
@@ -56,11 +70,15 @@ class LoadWorkerTest(unittest.TestCase):
                     self.assertEqual(prerequisite_handle, 0)
             events.append(("submit", layer))
             if layer == fail_submit:
-                raise RuntimeError("submit failed")
+                error = RuntimeError("submit failed")
+                if on_submit_error is not None:
+                    on_submit_error(error)
+                raise error
             submitted.append(layer)
             return [layer]
 
         def check(layer):
+            self.assertIsNone(owned_layers, "split GET must use Wait without Check")
             self.assertNotIn(layer, reaped)
             if layer == fail_check:
                 raise RuntimeError("check failed")
@@ -202,6 +220,71 @@ class LoadWorkerTest(unittest.TestCase):
                 self.assertTrue(
                     all(i < failure for i, e in enumerate(events) if e[0] == "wait")
                 )
+
+    def test_split_get_submits_only_owned_layers_before_waiting(self):
+        events = self.run_worker(owned_layers=(2, 3))
+        self.assertEqual(
+            events,
+            [
+                ("indices_ready", None),
+                ("submit", 2),
+                ("submit", 3),
+                ("wait", 2),
+                ("complete", 2),
+                ("wait", 3),
+                ("complete", 3),
+                ("result", True),
+            ],
+        )
+
+    def test_split_get_reports_failure_before_draining_later_layers(self):
+        events = self.run_worker(owned_layers=(2, 3), fail_wait=2)
+        self.assertLess(
+            events.index(("fatal", "wait failed")), events.index(("wait", 3))
+        )
+        self.assertEqual(events[-1], ("result", False))
+
+    def test_split_owner_waits_before_broadcast_and_invalidates_old_scratch(self):
+        counters = load_source(
+            "ucm/integration/sglang/patch/v0520/layerwise_load_counter.py",
+            Future=Future,
+        )
+        split = load_source(
+            "ucm/integration/sglang/dsa_layer_split.py",
+            wraps=wraps,
+            LayerWiseLoadCounter=counters.LayerWiseLoadCounter,
+        )
+        broadcast = Mock()
+        pool = types.SimpleNamespace(
+            layer_num=4,
+            start_layer=0,
+            remote_kv_layer_id=2,
+            index_key_cache=types.SimpleNamespace(remote_layer_id=2),
+            _broadcast_tensor_from_owner=broadcast,
+            _finalize_pending_kv_broadcast=Mock(),
+        )
+        counter = split.DsaLayerSplitLoadCounter(pool, (2, 3))
+        batch = counter.update_producer()
+        counter.set_consumer(batch)
+        self.assertIsNone(pool.remote_kv_layer_id)
+        self.assertIsNone(pool.index_key_cache.remote_layer_id)
+        pool._finalize_pending_kv_broadcast.assert_called_once_with(
+            set_remote_layer_id=False
+        )
+        with patch.object(
+            counter.futures[batch][2], "result", side_effect=RuntimeError("not ready")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "not ready"):
+                pool._broadcast_tensor_from_owner("kv", 2)
+        broadcast.assert_not_called()
+        counter.complete(batch, 2)
+        pool._broadcast_tensor_from_owner("kv", 2)
+        broadcast.assert_called_once_with("kv", 2)
+        counter.release_consumer(batch)
+        self.assertIn(batch, counter.futures)
+        counter.complete(batch, 3)
+        counter.load_finished(batch)
+        self.assertNotIn(batch, counter.futures)
 
     def test_forward_event_is_passed_to_every_layer(self):
         events = self.run_worker(forward_event=True, supports_prerequisite=True)

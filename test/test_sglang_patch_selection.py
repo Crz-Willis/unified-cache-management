@@ -8,6 +8,7 @@ import os
 import sys
 import types
 import unittest
+from copy import deepcopy
 from unittest.mock import Mock, patch
 
 from common.sglang_utils import load_source
@@ -151,6 +152,77 @@ class PatchSelectionTest(unittest.TestCase):
             self.assertLogs(patch_module.logger, level="WARNING"),
         ):
             patch_module.apply_all_patches()
+
+    def test_layerwise_linker_rejects_full_prefill_during_startup_validation(self):
+        linker_config = load_source(
+            "ucm/integration/sglang/patch/v0520/linker_config.py"
+        )
+        args_patch = load_source(
+            "ucm/integration/sglang/patch/v0520/server_args_patch.py",
+            UnifiedCacheLinkerConfig=linker_config.UnifiedCacheLinkerConfig,
+            deepcopy=deepcopy,
+        )
+        validate = Mock()
+
+        class ServerArgs:
+            @classmethod
+            def from_cli_args(cls, args):
+                return cls()
+
+            def check_server_args(self):
+                validate()
+
+        server_args_module = types.SimpleNamespace(
+            ServerArgs=ServerArgs, add_cli_args_from_dataclass=Mock(_ucm_patched=False)
+        )
+        modules = {
+            "sglang.srt": types.SimpleNamespace(server_args=server_args_module),
+            "sglang.srt.arg_groups.overrides": types.SimpleNamespace(
+                resolving_view=lambda args: args.resolved
+            ),
+            "sglang.srt.model_executor.cuda_graph_config": types.SimpleNamespace(
+                Backend=types.SimpleNamespace(FULL="full")
+            ),
+        }
+
+        with patch.dict(sys.modules, modules):
+            args_patch.apply()
+            for linker, enabled, prefill, rejects in (
+                ("UcmLayerWiseLinker", True, "full", True),
+                ("UcmLayerWiseLinker", True, "breakable", False),
+                ("UcmLayerWiseLinker", True, "tc_piecewise", False),
+                ("UcmLayerWiseLinker", True, "disabled", False),
+                ("UcmDirectLinker", True, "full", False),
+                ("UcmLayerWiseLinker", False, "full", False),
+            ):
+                with self.subTest(linker=linker, enabled=enabled, prefill=prefill):
+                    validate.reset_mock()
+                    cli = types.SimpleNamespace(
+                        enable_unified_cache_external_linker=enabled,
+                        unified_cache_external_linker_backend="dynamic",
+                        unified_cache_external_linker_config={
+                            "linker": linker,
+                            "linker_module_path": "ucm.integration.sglang.ucm_direct_linker",
+                        },
+                    )
+                    args = ServerArgs.from_cli_args(cli)
+                    args.resolved = types.SimpleNamespace(
+                        enable_unified_cache_external_linker=enabled,
+                        unified_cache_external_linker_backend="dynamic",
+                        cuda_graph_config=types.SimpleNamespace(
+                            prefill=types.SimpleNamespace(backend=prefill),
+                            decode=types.SimpleNamespace(backend="full"),
+                        ),
+                    )
+                    if rejects:
+                        with self.assertRaisesRegex(
+                            ValueError, r"--cuda-graph-backend-prefill=full"
+                        ):
+                            args.check_server_args()
+                        validate.assert_not_called()
+                    else:
+                        args.check_server_args()
+                        validate.assert_called_once_with()
 
 
 if __name__ == "__main__":

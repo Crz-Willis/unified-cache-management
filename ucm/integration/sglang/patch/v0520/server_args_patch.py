@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 
 def apply(*, allow_legacy_ucm: bool = False) -> None:
-    import sglang.srt.server_args as server_args
+    from sglang.srt import server_args
 
     original_add = server_args.add_cli_args_from_dataclass
     if getattr(original_add, "_ucm_patched", False):
@@ -77,3 +77,28 @@ def apply(*, allow_legacy_ucm: bool = False) -> None:
         return result
 
     server_args.ServerArgs.from_cli_args = classmethod(from_cli_args)
+
+    original_check = server_args.ServerArgs.check_server_args
+
+    def check_server_args(self):
+        config = vars(self).get("_ucm_linker_config", {})
+        if (
+            config.get("linker_module_path") == "ucm.integration.sglang.ucm_direct_linker"
+            and config.get("linker") == "UcmLayerWiseLinker"
+        ):
+            from sglang.srt.arg_groups.overrides import resolving_view
+            from sglang.srt.model_executor.cuda_graph_config import Backend
+
+            resolved = resolving_view(self)
+            if (
+                resolved.enable_unified_cache_external_linker
+                and resolved.unified_cache_external_linker_backend == "dynamic"
+                and resolved.cuda_graph_config.prefill.backend == Backend.FULL
+            ):
+                raise ValueError(
+                    "UcmLayerWiseLinker is incompatible with "
+                    "--cuda-graph-backend-prefill=full."
+                )
+        return original_check(self)
+
+    server_args.ServerArgs.check_server_args = check_server_args

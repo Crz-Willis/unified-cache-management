@@ -35,6 +35,37 @@ def apply():
 
     utils.TransferBackend._missing_ = classmethod(missing)
     choices.add_disagg_transfer_backend_choices(["ucm"])
+    from sglang.srt.arg_groups import model_hook, resolution_hooks
+
+    @resolution_hooks.register_resolution_hook("handle_model_specific_adjustments")
+    def allow_ucm_dsa_layer_split(server_args, previous):
+        cfg = model_hook.resolving_view(server_args)
+        if not (
+            cfg.enable_dsa_cache_layer_split
+            and cfg.disaggregation_transfer_backend == "ucm"
+        ):
+            return previous(server_args)
+        original_view = model_hook.resolving_view
+
+        class _UcmLayerSplitView:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __getattr__(self, name):
+                if name == "disaggregation_transfer_backend":
+                    return "mooncake"
+                return getattr(self._inner, name)
+
+        def patched_view(args):
+            view = original_view(args)
+            return _UcmLayerSplitView(view) if args is server_args else view
+
+        model_hook.resolving_view = patched_view
+        try:
+            return previous(server_args)
+        finally:
+            model_hook.resolving_view = original_view
+
     constructing_queue = ContextVar("ucm_pd_constructing_queue", default=None)
 
     def make_args():

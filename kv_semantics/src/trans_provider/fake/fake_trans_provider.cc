@@ -407,7 +407,8 @@ bool FakeTransProvider::StoreBytes(NodeId nodeId, const BinaryKey& key, std::uin
     const auto path = KeyPath(config_.storePath, nodeId, key);
     std::fstream output(path, std::ios::binary | std::ios::in | std::ios::out);
     if (!output) {
-        std::ofstream create(path, std::ios::binary);
+        // Another rank can create and write this key before this open.
+        std::ofstream create(path, std::ios::binary | std::ios::app);
         create.close();
         output.open(path, std::ios::binary | std::ios::in | std::ios::out);
     }

@@ -755,6 +755,26 @@ class LayoutPreparationTest(unittest.TestCase):
         self.assertEqual(calls[0][1], [0, 0, 1, 1])
         np.testing.assert_array_equal(calls[0][2], transfer.addresses.reshape(4, 1))
 
+    def test_block_ids_ignore_cp_and_keep_nonreplicated_tp_separate(self):
+        def block_ids(cp_rank, tp_rank, pp_rank=0):
+            adapter = adapter_module.UcmDirectStoreAdapter(
+                connector_name="test",
+                module_path=None,
+                store_config={},
+                identity={
+                    "attn_cp_rank": cp_rank,
+                    "tp_rank": tp_rank,
+                    "pp_rank": pp_rank,
+                    "rank_replicated": False,
+                },
+            )
+            return adapter._block_ids(self.transfer())
+
+        ids = block_ids(cp_rank=0, tp_rank=0)
+        self.assertEqual(ids, block_ids(cp_rank=1, tp_rank=0))
+        self.assertNotEqual(ids, block_ids(cp_rank=0, tp_rank=1))
+        self.assertNotEqual(ids, block_ids(cp_rank=0, tp_rank=0, pp_rank=1))
+
     def test_custom_pipeline_stores_keep_their_public_methods(self):
         calls, dumped = [], []
 

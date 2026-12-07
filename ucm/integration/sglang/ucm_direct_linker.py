@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
+import signal
 import threading
 import time
 from collections import OrderedDict, deque
@@ -134,6 +136,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
     created from the UCM configuration.
     """
 
+    _attn_cp_rank = 0
+
     def __init__(
         self,
         server_args: Any,
@@ -155,12 +159,30 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._kv_allocator = params.token_to_kv_pool_allocator
         kvcache = self._kv_allocator.get_kvcache()
         self._kv_cache = kvcache
-        self.pool_group = resolve_hybrid_device_pool_group(
-            kvcache=kvcache,
-            page_size=self.page_size,
-            params=params,
-            components=components,
-        )
+        self._owned_layers: tuple[int, ...] | None = None
+        if getattr(kvcache, "layer_shard_enabled", False):
+            from ucm.integration.sglang.dsa_layer_split import build_device_pool_group
+
+            if (
+                params.pp_size != 1
+                or kvcache.start_layer != 0
+                or params.attn_cp_size != kvcache.layer_shard_size
+                or params.attn_cp_rank != kvcache.layer_shard_rank
+                or getattr(params, "mtp_draft_device_pools", ())
+            ):
+                raise ValueError("Unsupported UCM DSA layer split pool layout.")
+            start, end = kvcache._owned_local_layer_range()
+            self._owned_layers = tuple(range(start, end))
+            self.pool_group = build_device_pool_group(
+                kvcache, self.page_size, self._owned_layers
+            )
+        else:
+            self.pool_group = resolve_hybrid_device_pool_group(
+                kvcache=kvcache,
+                page_size=self.page_size,
+                params=params,
+                components=components,
+            )
         self.pools = self.pool_group.entry_map
         self.num_layers = self.pool_group.num_layers
         self._bundles = self._build_pool_bundles()
@@ -201,7 +223,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             self._tp_rank = torch.distributed.get_rank(group=tp_group)
             self._tp_size = torch.distributed.get_world_size(group=tp_group)
-        self._lookup_owner = True
+        if self._owned_layers is not None and self._tp_size != 1:
+            raise ValueError("UCM DSA layer split requires attention TP size 1.")
+        self._lookup_owner = self._owned_layers != ()
         self._dump_ranks = (0,) if self.pool_group.rank_replicated else (self._tp_rank,)
         self._log_pool_topology()
         try:
@@ -209,7 +233,22 @@ class UcmDirectLinker(UnifiedCacheLinker):
             self._init_metrics(params, extra_config)
             self.adapter.register_device_pools(self._pool_metadata())
             self._select_store_ranks(tp_group, self._attn_cp_size)
-            self.layer_done_counter = LayerWiseLoadCounter(self.num_layers)
+            if self._owned_layers is None:
+                self.layer_done_counter = LayerWiseLoadCounter(self.num_layers)
+            else:
+                from ucm.integration.sglang.dsa_layer_split import (
+                    DsaLayerSplitLoadCounter,
+                )
+
+                self.layer_done_counter = DsaLayerSplitLoadCounter(
+                    kvcache, self._owned_layers
+                )
+                logger.info(
+                    "UCM DSA layer split: cp_rank=%d/%d owned_layers=%s",
+                    params.attn_cp_rank,
+                    params.attn_cp_size,
+                    self._owned_layers,
+                )
             if PoolName.MAMBA in self.pools:
                 register = getattr(
                     params.req_to_token_pool, "register_layer_transfer_counter", None
@@ -373,6 +412,39 @@ class UcmDirectLinker(UnifiedCacheLinker):
             "rank_replicated": self.pool_group.rank_replicated,
             "device_id": int(device_module.current_device()),
         }
+        owned_layers = getattr(self, "_owned_layers", None)
+        if owned_layers is not None:
+            identity["dsa_layer_split"] = True
+
+        # Both split and full-replica DSA must agree on one full-model Store block.
+        if (
+            params.pp_size == 1
+            and (self._tp_size == 1 or owned_layers is None)
+            and not getattr(params, "mtp_draft_device_pools", ())
+            and self.pool_group.rank_replicated
+            and len(self.pools) == 2
+            and hasattr(PoolName, "KV")
+            and hasattr(PoolName, "INDEXER")
+            and set(self.pools) == {PoolName.KV, PoolName.INDEXER}
+            and len(self._bundles) == 1
+            and len(self._bundles[0].tensor_size_list) == 2
+            and (
+                owned_layers is not None
+                or self._bundles[0].layers == tuple(range(self.num_layers))
+            )
+        ):
+            bundle = self._bundles[0]
+            identity["dsa_shared_layout"] = (
+                self.num_layers,
+                bundle.tensor_size_list,
+                _pool_group_name(
+                    tuple(map(str, self.pools)), bundle.shard_size, self.num_layers
+                ),
+            )
+        elif owned_layers:
+            raise ValueError(
+                "UCM DSA layer split requires uniform KV and Indexer shards."
+            )
         return UcmDirectStoreAdapter.from_config(extra_config or {}, identity)
 
     def _pool_metadata(self) -> list[UcmPoolMetadata]:
@@ -705,6 +777,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
         return result
 
     def _expand(self, transfers: list[PoolTransfer], **kwargs) -> list[PoolTransfer]:
+        if getattr(self, "_owned_layers", None) == ():
+            return [
+                transfer
+                for transfer in transfers
+                if transfer.name == PoolName.KV and transfer.keys
+            ]
         return self.pool_group.resolve_transfers(transfers, **kwargs)
 
     @_record_interface_duration
@@ -929,6 +1007,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
             self._load_results.pop(counter_index, None)
 
     def _load_worker(self) -> None:
+        logged_completion = False
+        owned_layers = getattr(self, "_owned_layers", None)
+        layer_split = owned_layers is not None
         while True:
             task = self._load_queue.get()
             try:
@@ -954,6 +1035,18 @@ class UcmDirectLinker(UnifiedCacheLinker):
                     if prefetch
                     else "load_prepare_duration_ms"
                 )
+                reported_failure = False
+
+                def report_failure(
+                    error, *, prefetch=prefetch, counter_index=counter_index
+                ):
+                    nonlocal reported_failure
+                    if reported_failure:
+                        return
+                    reported_failure = True
+                    if not prefetch:
+                        self.layer_done_counter.fail(counter_index, error)
+                    self._report_layer_split_failure(error)
                 try:
                     start_timing(timings, prepare_metric, self._metrics_enabled)
                     prerequisite_handle = self._wait_transfer_events(
@@ -973,7 +1066,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
                     # can start computing before the entire batch is submitted.
                     in_flight: dict[int, list[Any]] = {}
                     next_complete = 0
-
                     def complete_layer(layer):
                         self.adapter.wait(in_flight.pop(layer))
                         finish_timing(
@@ -985,8 +1077,13 @@ class UcmDirectLinker(UnifiedCacheLinker):
                             self.layer_done_counter.complete(counter_index, layer)
                             self._record_metrics(load_ready_layers_total=1)
 
+                    submit_options = {}
+                    if layer_split:
+                        submit_options["on_submit_error"] = report_failure
                     try:
-                        for layer in range(self.num_layers):
+                        for layer in (
+                            owned_layers if layer_split else range(self.num_layers)
+                        ):
                             active_layer = layer
                             start_timing(
                                 timings,
@@ -997,22 +1094,50 @@ class UcmDirectLinker(UnifiedCacheLinker):
                                 prepared_transfers,
                                 layer,
                                 prerequisite_handle=prerequisite_handle,
+                                **submit_options,
                             )
+                            if layer_split:
+                                continue
                             while next_complete <= layer:
                                 # complete_layer() pops the layer before
                                 # waiting; tracking it here lets the cleanup
                                 # below finish its timing if that wait raises.
                                 active_layer = next_complete
                                 tasks = in_flight[next_complete]
+                                if not logged_completion and tasks:
+                                    logger.info(
+                                        "[CacheIO] op=layerwise_get completion=check_then_wait "
+                                        "cp_rank=%d tp_rank=%d batch=%d layer=%d prefetch=%s",
+                                        self._attn_cp_rank,
+                                        self._tp_rank,
+                                        counter_index,
+                                        next_complete,
+                                        prefetch,
+                                    )
+                                    logged_completion = True
                                 if not all(self.adapter.check(t) for t in tasks):
                                     break
                                 complete_layer(next_complete)
                                 next_complete += 1
 
-                        while next_complete < self.num_layers:
-                            active_layer = next_complete
-                            complete_layer(next_complete)
-                            next_complete += 1
+                        while in_flight:
+                            active_layer = next(iter(in_flight))
+                            if layer_split and not logged_completion and in_flight[active_layer]:
+                                logger.info(
+                                    "[CacheIO] op=layerwise_get completion=direct_wait "
+                                    "cp_rank=%d tp_rank=%d batch=%d layer=%d prefetch=%s",
+                                    self._attn_cp_rank,
+                                    self._tp_rank,
+                                    counter_index,
+                                    active_layer,
+                                    prefetch,
+                                )
+                                logged_completion = True
+                            complete_layer(active_layer)
+                    except BaseException as error:
+                        if layer_split:
+                            report_failure(error)
+                        raise
                     finally:
                         # A failed submit or wait must not leave prefetched
                         # tasks writing into device slots after this batch ends.
@@ -1045,7 +1170,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                                 )
                 except BaseException as error:
                     landed = False
-                    if not prefetch:
+                    if layer_split:
+                        report_failure(error)
+                    elif not prefetch:
                         self.layer_done_counter.fail(counter_index, error)
                     logger.exception(
                         "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] "
@@ -1067,10 +1194,18 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         task.future.set_result(landed)
                     elif self._requires_load_finish:
                         self._load_results[counter_index].set_result(landed)
-                    else:
+                    elif landed or not layer_split:
                         self._completed_loads.put(list(pending))
+                    if layer_split and not prefetch:
+                        self.layer_done_counter.load_finished(counter_index)
             finally:
                 self._load_queue.task_done()
+
+    def _report_layer_split_failure(self, error: BaseException) -> None:
+        logger.error("UCM DSA layer split worker failed: %s", error)
+        # The peer may be blocked in a CP collective. Use SGLang's worker
+        # supervisor signal, which is independent of that communicator.
+        os.kill(os.getppid(), signal.SIGQUIT)
 
     def _partition_offload(self, expanded: list[PoolTransfer]) -> list[PoolTransfer]:
         # Empty transfers cannot be dumped or supply a tail key for owner selection.
@@ -1146,6 +1281,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
             return False
         self._freeze_gc_once()
         selected = self._partition_offload(expanded)
+        if getattr(self, "_owned_layers", None) == ():
+            selected = []
         if not selected:
             self._record_metrics(offload_skipped_total=1)
             # Empty ranks still occupy their position in the node-result FIFO.
@@ -1179,6 +1316,27 @@ class UcmDirectLinker(UnifiedCacheLinker):
             pending.tasks = self.adapter.submit_offload(
                 pending.transfers, prerequisite_handle=prerequisite_handle
             )
+            if getattr(self, "_owned_layers", None) is not None:
+                if (
+                    not getattr(self, "_logged_offload_completion", False)
+                    and pending.tasks
+                ):
+                    logger.info(
+                        "[CacheIO] op=ordinary_put completion=direct_wait "
+                        "cp_rank=%d tp_rank=%d node_sequence=%d",
+                        self._attn_cp_rank,
+                        self._tp_rank,
+                        pending.sequence,
+                    )
+                    self._logged_offload_completion = True
+                self.adapter.wait(pending.tasks)
+                finish_timing(timings, "offload_io_duration_ms")
+                if observation is not None:
+                    observation.finish(True)
+                pending.tasks = []
+                pending.transfers = []
+                pending.ready_events = []
+                pending.result = True
         except BaseException:
             finish_timing(timings, "offload_prepare_duration_ms")
             finish_timing(timings, "offload_io_duration_ms")
@@ -1196,6 +1354,18 @@ class UcmDirectLinker(UnifiedCacheLinker):
 
     def _poll_node_offload(self, pending: _PendingOffload) -> None:
         try:
+            if (
+                not getattr(self, "_logged_offload_completion", False)
+                and pending.tasks
+            ):
+                logger.info(
+                    "[CacheIO] op=ordinary_put completion=check_then_wait "
+                    "cp_rank=%d tp_rank=%d node_sequence=%d",
+                    self._attn_cp_rank,
+                    self._tp_rank,
+                    pending.sequence,
+                )
+                self._logged_offload_completion = True
             completed = all(self.adapter.check(t) for t in pending.tasks)
         except BaseException:
             logger.exception(
@@ -1349,7 +1519,10 @@ class UcmLayerWiseLinker(UcmDirectLinker):
         self.release_source_pages = None
         self._accept_saves = True
         super().__init__(*args, **kwargs)
-        self._save_owner = self._tp_rank == self._dump_ranks[0]
+        self._save_owner = (
+            getattr(self, "_owned_layers", None) != ()
+            and self._tp_rank == self._dump_ranks[0]
+        )
         self._save_layers = frozenset(
             layer for bundle in self._bundles for layer in bundle.layers
         )
@@ -1436,7 +1609,11 @@ class UcmLayerWiseLinker(UcmDirectLinker):
             and plan.queued_layers == self._save_layers
         )
 
-    def _finish_save_layer(self, index: int, success: bool) -> None:
+    def _finish_save_layer(
+        self,
+        index: int,
+        success: bool,
+    ) -> None:
         with self._save_lock:
             plan = self.save_plans[index]
             plan.failed |= not success

@@ -76,6 +76,11 @@ def apply() -> None:
             from ucm.integration.sglang.patch.v0520 import layerwise_put_patch
 
             layerwise_put_patch.apply(cache, ctx.tp_worker, linker)
+        if getattr(linker, "_owned_layers", None) is not None:
+            from ucm.integration.sglang.dsa_layer_split import bind_worker
+
+            # Wrap the worker forward after any layerwise PUT hooks are installed.
+            bind_worker(ctx.tp_worker, counter)
         return cache
 
     create_unified_radix_cache._ucm_patched = True

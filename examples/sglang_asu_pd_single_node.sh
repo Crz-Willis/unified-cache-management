@@ -2,7 +2,7 @@
 # Single-node PD test for UCM + DSA cache layer split with a fake ASU.
 #
 #   prefill  GPU [P_BASE_GPU, P_BASE_GPU+P_TP)  sglang_asu_pd_prefill.sh, UCM linker, layer split
-#   decode   GPU [D_BASE_GPU, D_BASE_GPU+D_TP)  plain Mooncake decode, no UCM linker
+#   decode   GPU [D_BASE_GPU, D_BASE_GPU+D_TP)  UCM PD decode (full-replica UCM linker) or Mooncake decode
 #   router   sglang_router PD mode
 #
 # Both workers load the full model, so on one 8 x H20-3e node (about 140 GiB
@@ -11,15 +11,17 @@
 #
 # Usage:
 #   bash examples/sglang_asu_pd_single_node.sh start    # preflight, P + D, router
-#   bash examples/sglang_asu_pd_single_node.sh smoke    # request, flush P cache, request again
+#   bash examples/sglang_asu_pd_single_node.sh smoke    # request, flush cache, request again
 #   bash examples/sglang_asu_pd_single_node.sh status
 #   bash examples/sglang_asu_pd_single_node.sh stop
 #
 # Common overrides (environment):
 #   MODEL_PATH, SGLANG_HOST_IP, PYTHON_BIN, LOG_DIR, UCM_CONFIG_FILE
+#   DISAGGREGATION_TRANSFER_BACKEND=ucm (or mooncake)
+#   P_UCM_LINKER=UcmLayerWiseLinker D_UCM_LINKER=UcmDirectLinker
 #   P_TP=4 D_TP=4 P_BASE_GPU=0 D_BASE_GPU=$P_TP D_DP=1 (D_DP>1 enables DP attention)
 #   P_PORT=31002 D_PORT=31001 ROUTER_PORT=31345 BOOTSTRAP_PORT=31145
-#   P_IB_DEVICE / D_IB_DEVICE (Mooncake NICs next to each GPU group)
+#   P_IB_DEVICE / D_IB_DEVICE (only used when DISAGGREGATION_TRANSFER_BACKEND!=ucm)
 #   UCM_DSA_CACHE_LAYER_SPLIT=1 (0 = full-replica UCM prefill, for comparison)
 #   KV_CACHE_DTYPE, CONTEXT_LENGTH  (applied to both workers; must match)
 #   P_EXTRA_ARGS, D_EXTRA_ARGS
@@ -28,12 +30,15 @@ set -euo pipefail
 script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 action=${1:-start}
 
-host=${SGLANG_HOST_IP:-141.111.65.132}
+host=${SGLANG_HOST_IP:-141.111.65.134}
 model_path=${MODEL_PATH:-/home/models/GLM-5.2-W4AFP8}
 python_bin=${PYTHON_BIN:-python}
-log_dir=${LOG_DIR:-/home/z00591349/pd_logs}
+log_dir=${LOG_DIR:-/home/cwc/LOG/layer_split}
 state_dir=${STATE_DIR:-$log_dir/current}
 ucm_config_file=${UCM_CONFIG_FILE:-"$script_dir/ucm_asu.yaml"}
+transfer_backend=${DISAGGREGATION_TRANSFER_BACKEND:-ucm}
+p_ucm_linker=${P_UCM_LINKER:-UcmLayerWiseLinker}
+d_ucm_linker=${D_UCM_LINKER:-UcmDirectLinker}
 
 p_tp=${P_TP:-4}
 d_tp=${D_TP:-4}
@@ -50,9 +55,9 @@ p_dist_port=${P_DIST_PORT:-31500}
 d_dist_port=${D_DIST_PORT:-31501}
 prefill_bootstrap_url="http://$host:$bootstrap_port/route?prefill_dp_rank=-1&prefill_cp_rank=-1&target_tp_rank=-1&target_pp_rank=-1"
 
-# 132 (fbs-h20-01) mapping: odd mlx5 ports for Mooncake, GPU i <-> mlx5_(2i+1).
-p_ib_device=${P_IB_DEVICE:-mlx5_1,mlx5_3,mlx5_5,mlx5_7}
-d_ib_device=${D_IB_DEVICE:-mlx5_9,mlx5_11,mlx5_13,mlx5_15}
+# Optional IB devices; unused by UCM PD and auto-detected by Mooncake when unset.
+p_ib_device=${P_IB_DEVICE:-}
+d_ib_device=${D_IB_DEVICE:-}
 
 layer_split=${UCM_DSA_CACHE_LAYER_SPLIT:-1}
 ready_timeout=${READY_TIMEOUT:-1800}
@@ -171,12 +176,18 @@ common_env() {
 
 start_prefill() {
   local log_file=$state_dir/prefill.log
-  log "starting prefill: GPU $p_base_gpu..$((p_base_gpu + p_tp - 1)), TP/CP $p_tp, layer split=$layer_split"
+  log "starting prefill: GPU $p_base_gpu..$((p_base_gpu + p_tp - 1)), TP/CP $p_tp, backend=$transfer_backend, linker=$p_ucm_linker, layer split=$layer_split"
   (
     export PORT=$p_port TP_SIZE=$p_tp ATTN_CP_SIZE=$p_tp BASE_GPU_ID=$p_base_gpu
     # SGLang also uses the dist-init host to register prefill ranks.
-    export DIST_INIT_ADDR="$host:$p_dist_port" IB_DEVICE=$p_ib_device BOOTSTRAP_PORT=$bootstrap_port
-    export DISAGGREGATION_MODE=prefill UCM_DSA_CACHE_LAYER_SPLIT=$layer_split
+    export DIST_INIT_ADDR="$host:$p_dist_port" BOOTSTRAP_PORT=$bootstrap_port
+    export DISAGGREGATION_MODE=prefill DISAGGREGATION_TRANSFER_BACKEND=$transfer_backend
+    export UCM_DSA_CACHE_LAYER_SPLIT=$layer_split UCM_LINKER=$p_ucm_linker
+    if [[ $transfer_backend != ucm && -n $p_ib_device ]]; then
+      export IB_DEVICE=$p_ib_device
+    else
+      unset IB_DEVICE
+    fi
     export MODEL_PATH=$model_path PYTHON_BIN=$python_bin UCM_CONFIG_FILE=$ucm_config_file
     export LOG_DIR=$state_dir LOG_FILE=- EXTRA_ARGS=${P_EXTRA_ARGS:-}
     exec setsid bash "$script_dir/sglang_asu_pd_prefill.sh" >"$log_file" 2>&1 </dev/null
@@ -207,9 +218,30 @@ start_decode() {
     --log-level info
     --watchdog-timeout 3600
     --disaggregation-mode decode
-    --disaggregation-transfer-backend mooncake
-    --disaggregation-ib-device "$d_ib_device"
+    --disaggregation-transfer-backend "$transfer_backend"
   )
+  if [[ $transfer_backend == ucm ]]; then
+    local decode_linker_config
+    decode_linker_config=$("$python_bin" -c '
+import json
+import os
+import sys
+
+print(json.dumps({
+    "linker_module_path": "ucm.integration.sglang.ucm_direct_linker",
+    "linker": sys.argv[2],
+    "linker_extra_config": {"UCM_CONFIG_FILE": os.path.abspath(sys.argv[1])},
+}))
+' "$ucm_config_file" "$d_ucm_linker")
+    args+=(
+      --disaggregation-decode-enable-radix-cache
+      --enable-unified-cache-external-linker
+      --unified-cache-external-linker-backend dynamic
+      --unified-cache-external-linker-config "$decode_linker_config"
+    )
+  elif [[ -n $d_ib_device ]]; then
+    args+=(--disaggregation-ib-device "$d_ib_device")
+  fi
   # No --disaggregation-bootstrap-port here: the bootstrap server lives on the
   # prefill side, and D learns its address from the router.
   if (( d_dp > 1 )); then
@@ -220,10 +252,19 @@ start_decode() {
   # shellcheck disable=SC2206
   local extra=(${D_EXTRA_ARGS:-})
 
-  log "starting decode: GPU $d_base_gpu..$((d_base_gpu + d_tp - 1)), TP $d_tp, DP $d_dp, no UCM linker"
+  if [[ $transfer_backend == ucm ]]; then
+    log "starting decode: GPU $d_base_gpu..$((d_base_gpu + d_tp - 1)), TP $d_tp, DP $d_dp, backend=ucm, linker=$d_ucm_linker"
+  else
+    log "starting decode: GPU $d_base_gpu..$((d_base_gpu + d_tp - 1)), TP $d_tp, DP $d_dp, backend=$transfer_backend, no UCM linker"
+  fi
   (
-    # Decode does not use UCM; keep the patch hooks out of this process.
-    unset ENABLE_UCM_PATCH UCM_DSA_CACHE_LAYER_SPLIT
+    unset UCM_DSA_CACHE_LAYER_SPLIT
+    if [[ $transfer_backend == ucm ]]; then
+      export ENABLE_UCM_PATCH=1
+    else
+      # Non-UCM decode does not use UCM; keep the patch hooks out of this process.
+      unset ENABLE_UCM_PATCH
+    fi
     export SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD=${D_DENSE_ATTN_KV_LEN_THRESHOLD:-20}
     exec setsid "$python_bin" -m sglang.launch_server "${args[@]}" ${extra[@]+"${extra[@]}"} \
       >"$log_file" 2>&1 </dev/null
@@ -326,6 +367,10 @@ print(json.dumps({"text": text, "sampling_params": {"temperature": 0, "max_new_t
     if (( round == 2 )); then
       log "flushing prefill radix cache"
       curl -sf -m 60 -X POST "http://$host:$p_port/flush_cache" >/dev/null || die "flush_cache failed"
+      if [[ $transfer_backend == ucm ]]; then
+        log "flushing decode radix cache"
+        curl -sf -m 60 -X POST "http://$host:$d_port/flush_cache" >/dev/null || die "decode flush_cache failed"
+      fi
       sleep "${SMOKE_FLUSH_WAIT:-5}"
     fi
     reply=$(curl -s -m 1800 "$router/generate" -H 'Content-Type: application/json' -d "$body")

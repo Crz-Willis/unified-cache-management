@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Launch only the prefill worker for a Mooncake PD deployment.
+# Launch only the prefill worker for a UCM or Mooncake PD deployment.
 set -euo pipefail
 
-host=${SGLANG_HOST_IP:-141.111.65.132}
+host=${SGLANG_HOST_IP:-141.111.65.134}
 port=${PORT:-30002}
 model_path=${MODEL_PATH:-/home/models/GLM-5-FP8}
-log_dir=${LOG_DIR:-/home/z00591349/logs}
+log_dir=${LOG_DIR:-/home/cwc/LOG/layer_split}
 python_bin=${PYTHON_BIN:-python}
 script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ucm_config_file=${UCM_CONFIG_FILE:-"$script_dir/ucm_asu.yaml"}
@@ -14,16 +14,22 @@ ucm_config_file=${UCM_CONFIG_FILE:-"$script_dir/ucm_asu.yaml"}
 tp_size=${TP_SIZE:-8}
 attn_cp_size=${ATTN_CP_SIZE:-$tp_size}
 log_file=${LOG_FILE:-}  # "-" disables the tee and writes to stdout only.
+transfer_backend=${DISAGGREGATION_TRANSFER_BACKEND:-ucm}
+ucm_linker=${UCM_LINKER:-UcmLayerWiseLinker}
 
 disaggregation_args=(
   --disaggregation-mode prefill
-  --disaggregation-transfer-backend mooncake
+  --disaggregation-transfer-backend "$transfer_backend"
 )
 if [[ ${UCM_DSA_CACHE_LAYER_SPLIT:-0} == 1 ]]; then
   export UCM_DSA_CACHE_LAYER_SPLIT=1
   disaggregation_args+=(--enable-dsa-cache-layer-split --disable-prefill-cuda-graph)
 fi
-[[ -n ${IB_DEVICE:-} ]] && disaggregation_args+=(--disaggregation-ib-device "$IB_DEVICE")
+# UCM PD transfers KV via shared ASU and control via ZMQ TCP, so IB_DEVICE is
+# only needed for RDMA backends such as Mooncake.
+if [[ $transfer_backend != ucm && -n ${IB_DEVICE:-} ]]; then
+  disaggregation_args+=(--disaggregation-ib-device "$IB_DEVICE")
+fi
 [[ -n ${BOOTSTRAP_PORT:-} ]] && disaggregation_args+=(--disaggregation-bootstrap-port "$BOOTSTRAP_PORT")
 
 placement_args=()
@@ -63,10 +69,10 @@ import sys
 
 print(json.dumps({
     "linker_module_path": "ucm.integration.sglang.ucm_direct_linker",
-    "linker": "UcmLayerWiseLinker",
+    "linker": sys.argv[2],
     "linker_extra_config": {"UCM_CONFIG_FILE": os.path.abspath(sys.argv[1])},
 }))
-' "$ucm_config_file")
+' "$ucm_config_file" "$ucm_linker")
 
 launch_cmd=("$python_bin" -m sglang.launch_server \
   --model-path "$model_path" \

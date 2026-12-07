@@ -368,7 +368,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
         # Both split and full-replica DSA must agree on one full-model Store block.
         if (
             params.pp_size == 1
-            and self._tp_size == 1
+            and (self._tp_size == 1 or owned_layers is None)
             and not getattr(params, "mtp_draft_device_pools", ())
             and self.pool_group.rank_replicated
             and set(self.pools) == {PoolName.KV, PoolName.INDEXER}
@@ -1184,15 +1184,23 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._offload_queue.put(_OffloadWork(selected, ready_events, pc_keys=keys))
         return True
 
-    def wait_pc_keys(self, page_hashes: list[str]) -> Future[bool]:
-        """Wait for in-flight writes and verify keys that have no local receipt."""
-        result = Future()
+    def _collect_pc_waiters(
+        self, page_hashes: list[str]
+    ) -> tuple[set[Future[bool]], list[str]]:
+        if getattr(self, "_owned_layers", None) == ():
+            return set(), []
         with self._pc_lock:
             pending = {self._inflight_pc_keys.get(key) for key in page_hashes}
             committed = [
                 key for key in page_hashes if key not in self._inflight_pc_keys
             ]
         pending.discard(None)
+        return pending, committed
+
+    def wait_pc_keys(self, page_hashes: list[str]) -> Future[bool]:
+        """Wait for in-flight writes and verify keys that have no local receipt."""
+        result = Future()
+        pending, committed = self._collect_pc_waiters(page_hashes)
         if committed:
             transfers = self._expand([PoolTransfer(PoolName.KV, keys=committed)])
             probes = self._page_transfers(transfers, for_io=False)
@@ -1221,6 +1229,10 @@ class UcmDirectLinker(UnifiedCacheLinker):
     def offload_async(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
         if self._closed or not self._offload_thread.is_alive():
             return None
+        if getattr(self, "_owned_layers", None) == ():
+            future: Future[bool] = Future()
+            future.set_result(True)
+            return future
         expanded = self._expand(transfers, allow_partial=True)
         if not expanded:
             return None
@@ -1338,10 +1350,18 @@ class UcmDirectLinker(UnifiedCacheLinker):
                     if pending.result is not None:
                         continue
                     if (receipts := pending.receipts) is not None:
-                        if any(f.done() and not f.result() for f in receipts):
-                            pending.result = False
-                        elif all(f.done() for f in receipts):
-                            pending.result = True
+                        if all(f.done() for f in receipts):
+                            for f in receipts:
+                                err = f.exception()
+                                if isinstance(err, UnquiescedTransferError):
+                                    pending.error = err
+                                    pending.result = False
+                                    break
+                                if err is not None or not f.result():
+                                    pending.result = False
+                                    break
+                            if pending.result is None:
+                                pending.result = True
                         continue
                     try:
                         if not logged_completion and pending.tasks:
@@ -1481,6 +1501,7 @@ class _SavePlan:
     settled: bool = False
     prepared: dict | None = None
     timing: _LayerwisePutTiming | None = None
+    error: UnquiescedTransferError | None = None
 
 
 class LayerwiseSaver:
@@ -1606,6 +1627,21 @@ class UcmLayerWiseLinker(UcmDirectLinker):
             for receipt in self._page_receipts.get(key, {}).values()
         }
 
+    def _collect_pc_waiters(
+        self, page_hashes: list[str]
+    ) -> tuple[set[Future[bool]], list[str]]:
+        if getattr(self, "_owned_layers", None) == ():
+            return set(), []
+        pending, remaining = super()._collect_pc_waiters(page_hashes)
+        committed: list[str] = []
+        for key in remaining:
+            receipts = self._page_receipts.get(key)
+            if receipts:
+                pending.update(receipts.values())
+            else:
+                committed.append(key)
+        return pending, committed
+
     def _enqueue_save_layer(self, index: int, layer_id: int) -> None:
         if index < 0 or layer_id not in self._save_layers:
             return
@@ -1642,10 +1678,17 @@ class UcmLayerWiseLinker(UcmDirectLinker):
             and plan.queued_layers == self._save_layers
         )
 
-    def _finish_save_layer(self, index: int, success: bool) -> None:
+    def _finish_save_layer(
+        self,
+        index: int,
+        success: bool,
+        error: UnquiescedTransferError | None = None,
+    ) -> None:
         with self._save_lock:
             plan = self.save_plans[index]
             plan.failed |= not success
+            if error is not None and plan.error is None:
+                plan.error = error
             plan.outstanding -= 1
             result = self._save_result(plan)
         if result is not None:
@@ -1654,7 +1697,7 @@ class UcmLayerWiseLinker(UcmDirectLinker):
     def _publish_save_result(self, index: int, plan: _SavePlan, result: bool) -> None:
         timing = plan.timing
         finished_at = time.perf_counter() if timing is not None else 0.0
-        plan.completion.set_result(result)
+        _complete_transfer_future(plan.completion, result, plan.error)
         if timing is not None:
             logger.info(
                 "[LayerwisePutTiming] cp_rank=%d tp_rank=%d batch=%d pages=%d "
@@ -1766,6 +1809,7 @@ class UcmLayerWiseLinker(UcmDirectLinker):
             work, tasks, success = item
             timing = self.save_plans[work.save_index].timing
             wait_at = time.perf_counter() if timing is not None else 0.0
+            wait_error: UnquiescedTransferError | None = None
             try:
                 if not logged_store_wait:
                     logger.info(
@@ -1777,7 +1821,18 @@ class UcmLayerWiseLinker(UcmDirectLinker):
                         work.layer_id,
                     )
                     logged_store_wait = True
-                self.adapter.wait(tasks)
+                if self.protect_pc_write_sources:
+                    self.adapter.wait_until_quiescent(tasks)
+                else:
+                    self.adapter.wait(tasks)
+            except UnquiescedTransferError as error:
+                logger.exception(
+                    "UCM layerwise PUT wait unquiesced batch=%d layer=%d",
+                    work.save_index,
+                    work.layer_id,
+                )
+                success = False
+                wait_error = error
             except Exception:
                 logger.exception(
                     "UCM layerwise PUT wait failed batch=%d layer=%d",
@@ -1787,7 +1842,7 @@ class UcmLayerWiseLinker(UcmDirectLinker):
                 success = False
             if timing is not None:
                 timing.store_wait_s += time.perf_counter() - wait_at
-            self._finish_save_layer(work.save_index, success)
+            self._finish_save_layer(work.save_index, success, error=wait_error)
             self.put_wait_queue.task_done()
             del item, work, tasks
         self.put_wait_queue.task_done()

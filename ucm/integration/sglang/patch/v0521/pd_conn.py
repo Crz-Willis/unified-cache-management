@@ -87,9 +87,13 @@ class _DecodeRoom:
     slots: torch.Tensor
     events: list
     aux_index: int
+    expected_senders: int = 1
     chunks: dict[int, Future] = field(default_factory=dict)
+    chunk_acks: dict[int, set[int]] = field(default_factory=dict)
+    chunk_meta: dict[int, tuple[int, tuple[str, ...]]] = field(default_factory=dict)
     ranges: dict[int, tuple[int, int]] = field(default_factory=dict)
     total_chunks: int | None = None
+    aux_written: bool = False
     aborted: bool = False
 
 
@@ -98,6 +102,9 @@ class UcmKVManager(CommonKVManager):
 
     def __init__(self, args, disaggregation_mode, server_args, is_mla_backend=False):
         self.linker = args.shared_linker
+        self.is_dsa_layer_split = (
+            getattr(self.linker, "_owned_layers", None) is not None
+        )
         config = self.linker.adapter._store_config
         if str(config.get("store_pipeline", "")).strip().upper() != "ASU":
             raise ValueError("UCM PD requires store_pipeline=ASU")
@@ -109,13 +116,24 @@ class UcmKVManager(CommonKVManager):
         )
         args.tree_cache._ucm_pd_manager = self
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
+        layer_split_prefill = (
+            disaggregation_mode == DisaggregationMode.PREFILL
+            and self.is_mla_backend
+            and self.is_dsa_layer_split
+            and self.attn_tp_size == 1
+        )
         if (
             self.pp_size != 1
             or self.dcp_size != 1
-            or (self.attn_cp_size > 1 and self.enable_all_cp_ranks_for_transfer)
+            or (
+                self.attn_cp_size > 1
+                and self.enable_all_cp_ranks_for_transfer
+                and not layer_split_prefill
+            )
         ):
             raise ValueError(
-                "UCM PD requires PP=1, DCP=1 and a single authoritative CP rank"
+                "UCM PD requires PP=1, DCP=1 and either a single authoritative CP rank "
+                "or MLA DSA layer-split Prefill with attn_tp_size=1"
             )
         if (
             disaggregation_mode == DisaggregationMode.DECODE
@@ -215,18 +233,38 @@ class UcmKVManager(CommonKVManager):
         if state.aborted or kind not in (b"KV_CHUNK_READY", b"KV_DONE"):
             return
         chunk, start, keys = message["chunk"], message["start"], message["keys"]
+        cp_rank = int(message.get("cp_rank", 0))
         if chunk in state.chunks:
             return
         end = start + len(keys)
         if chunk < 0 or start < 0 or end > len(state.slots):
             raise ValueError("UCM PD chunk is outside its allocated page range")
+        acks = state.chunk_acks.setdefault(chunk, set())
+        if cp_rank in acks:
+            return
+        meta = (start, tuple(keys))
+        existing_meta = state.chunk_meta.get(chunk)
+        if existing_meta is not None and existing_meta != meta:
+            raise ValueError(
+                "Prefill CP ranks reported inconsistent UCM PD chunk metadata"
+            )
+        state.chunk_meta[chunk] = meta
+        if kind == b"KV_DONE":
+            total = chunk + 1
+            if state.total_chunks is not None:
+                if state.expected_senders == 1:
+                    raise ValueError("Repeated UCM PD final chunk")
+                if state.total_chunks != total:
+                    raise ValueError("Inconsistent UCM PD final chunk")
+            if not state.aux_written and (aux or cp_rank == 0):
+                self._write_aux(state.aux_index, aux)
+                state.aux_written = True
+            state.total_chunks = total
+        acks.add(cp_rank)
+        if len(acks) < state.expected_senders:
+            return
         if any(start < right and left < end for left, right in state.ranges.values()):
             raise ValueError("Overlapping UCM PD chunks")
-        if kind == b"KV_DONE":
-            if state.total_chunks is not None:
-                raise ValueError("Repeated UCM PD final chunk")
-            self._write_aux(state.aux_index, aux)
-            state.total_chunks = chunk + 1
         state.ranges[chunk] = (start, end)
         if keys:
             transfer = PoolTransfer(
@@ -354,12 +392,15 @@ class UcmKVManager(CommonKVManager):
                 if pending:
                     break
                 phase = "chunk publication"
+                layer_split = getattr(self, "is_dsa_layer_split", False)
+                cp_rank = int(getattr(self, "attn_cp_rank", 0))
+                send_aux = chunk.last and (not layer_split or cp_rank == 0)
                 aux = (
                     [
                         ctypes.string_at(ptr, size)
                         for ptr, size in self._aux_rows(chunk.aux_index)
                     ]
-                    if chunk.last
+                    if send_aux
                     else []
                 )
                 payload = {
@@ -367,6 +408,8 @@ class UcmKVManager(CommonKVManager):
                     "start": chunk.start,
                     "keys": chunk.keys,
                 }
+                if layer_split:
+                    payload["cp_rank"] = cp_rank
                 for peer in state.subscribers:
                     self._send(
                         peer,
@@ -568,10 +611,20 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
         if self.conclude_state == KVPoll.Failed:
             return
         info = self.prefill_info
+        self.prefill_layer_split = bool(
+            getattr(info, "enable_dsa_cache_layer_split", False)
+        )
         if (
             info.pp_size != 1
-            or len(self.target_cp_ranks) != 1
-            or info.enable_dsa_cache_layer_split
+            or (
+                self.prefill_layer_split
+                and (
+                    not self.kv_mgr.is_mla_backend
+                    or info.attn_tp_size != 1
+                    or not self.target_cp_ranks
+                )
+            )
+            or (not self.prefill_layer_split and len(self.target_cp_ranks) != 1)
             or (
                 not self.kv_mgr.is_mla_backend
                 and info.attn_tp_size != self.kv_mgr.attn_tp_size
@@ -605,7 +658,11 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
             slots = pages[:, None] * page + torch.arange(page, device=device)
             ready = torch.cuda.Event()
             ready.record(schedule)
-        mgr.decode_rooms[room] = _DecodeRoom(slots, [ready], aux_index)
+        layer_split = bool(getattr(self, "prefill_layer_split", False))
+        expected_senders = len(self.target_cp_ranks) if layer_split else 1
+        mgr.decode_rooms[room] = _DecodeRoom(
+            slots, [ready], aux_index, expected_senders=expected_senders
+        )
         self.init_time = time.time()
         self._ucm_peers = set()
         try:
@@ -614,12 +671,25 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
             ]
             subscribers = set(controls)
             if mgr.is_mla_backend:
-                owner = self._get_bootstrap_info_from_server(
-                    self.prefill_dp_rank, self.target_cp_ranks[0], 0, 0
-                )
-                if owner is None:
-                    raise RuntimeError("UCM PD write owner could not be located")
-                subscribers = {(owner["rank_ip"], owner["rank_port"])}
+                if layer_split:
+                    subscribers = set()
+                    for cp_rank in self.target_cp_ranks:
+                        owner = self._get_bootstrap_info_from_server(
+                            self.prefill_dp_rank, cp_rank, 0, 0
+                        )
+                        if owner is None:
+                            raise RuntimeError(
+                                f"UCM PD layer-split write owner cp_rank={cp_rank} "
+                                "could not be located"
+                            )
+                        subscribers.add((owner["rank_ip"], owner["rank_port"]))
+                else:
+                    owner = self._get_bootstrap_info_from_server(
+                        self.prefill_dp_rank, self.target_cp_ranks[0], 0, 0
+                    )
+                    if owner is None:
+                        raise RuntimeError("UCM PD write owner could not be located")
+                    subscribers = {(owner["rank_ip"], owner["rank_port"])}
             for peer in set(controls) | subscribers:
                 self._ucm_peers.add(peer)
                 mgr._send(

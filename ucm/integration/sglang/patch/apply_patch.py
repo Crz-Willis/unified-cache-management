@@ -73,6 +73,17 @@ def apply_all_patches() -> None:
         raise RuntimeError(
             f"SGLang version mismatch: expected {expected}, installed {version}."
         )
+    if os.environ.get("UCM_DSA_CACHE_LAYER_SPLIT") == "1":
+        from sglang.srt.mem_cache import registry
+
+        private_factory = getattr(registry, "_create_unified_radix_cache", None)
+        public_factory = getattr(registry, "create_unified_radix_cache", None)
+        if callable(private_factory) and not callable(public_factory):
+            from ucm.integration.sglang.patch.v0520 import sglang_linker_patch
+
+            sglang_linker_patch.apply(dsa_layer_split_only=True)
+            install_cache_match_logging()
+            return
     if _has_native_external_linker():
         logger.info(
             "SGLang %s has native out-of-tree linker support; "

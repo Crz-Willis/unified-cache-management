@@ -371,6 +371,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
             and (self._tp_size == 1 or owned_layers is None)
             and not getattr(params, "mtp_draft_device_pools", ())
             and self.pool_group.rank_replicated
+            and len(self.pools) == 2
+            and hasattr(PoolName, "KV")
+            and hasattr(PoolName, "INDEXER")
             and set(self.pools) == {PoolName.KV, PoolName.INDEXER}
             and len(self._bundles) == 1
             and len(self._bundles[0].tensor_size_list) == 2

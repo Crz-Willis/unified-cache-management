@@ -1,8 +1,10 @@
 """Keep UCM's PD cache ownership and Prompt writeback rules."""
 
+import logging
 from contextvars import ContextVar
 from functools import wraps
 
+logger = logging.getLogger(__name__)
 _stored_insert = ContextVar("ucm_pd_stored_insert", default=None)
 
 
@@ -14,9 +16,41 @@ def _insert_stored(cache, params, anchor):
         _stored_insert.reset(token)
 
 
+def _is_ucm_reset_managed(cache):
+    if cache is None:
+        return False
+    if getattr(cache, "_ucm_pd_manager", None) is not None:
+        return True
+    wrapper = getattr(cache, "linker", None)
+    return wrapper is not None and hasattr(wrapper, "_ucm_prefetch_quarantine")
+
+
+def _ucm_reset_blockers(cache):
+    if cache is None:
+        return {}
+    blockers = {}
+    manager = getattr(cache, "_ucm_pd_manager", None)
+    if manager is not None:
+        if manager.request_status:
+            blockers["request_status"] = len(manager.request_status)
+        if manager.decode_rooms:
+            blockers["decode_rooms"] = len(manager.decode_rooms)
+    wrapper = getattr(cache, "linker", None)
+    if wrapper is not None:
+        prefetches = getattr(wrapper, "_ucm_prefetches", None)
+        if prefetches:
+            blockers["prefetches"] = len(prefetches)
+        quarantine = getattr(wrapper, "_ucm_prefetch_quarantine", None)
+        if quarantine:
+            blockers["quarantine"] = len(quarantine)
+    return blockers
+
+
 def apply():
+    import torch
     from sglang.srt.disaggregation import decode, decode_schedule_batch_mixin
     from sglang.srt.disaggregation.utils import DisaggregationMode
+    from sglang.srt.managers import scheduler as scheduler_module
     from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
         UnifiedCacheLinkerWrapper,
     )
@@ -108,6 +142,42 @@ def apply():
             manager.teardown()
         return original_release(cache)
 
+    scheduler_cls = scheduler_module.Scheduler
+    original_is_fully_idle = scheduler_cls.is_fully_idle
+
+    @wraps(original_is_fully_idle)
+    def is_fully_idle(scheduler, for_health_check=False, ignore_waiting=False):
+        idle = original_is_fully_idle(
+            scheduler,
+            for_health_check=for_health_check,
+            ignore_waiting=ignore_waiting,
+        )
+        if idle and not for_health_check:
+            if _ucm_reset_blockers(getattr(scheduler, "tree_cache", None)):
+                return False
+        return idle
+
+    original_flush_cache = scheduler_cls.flush_cache
+
+    @wraps(original_flush_cache)
+    def flush_cache(scheduler, *args, **kwargs):
+        cache = getattr(scheduler, "tree_cache", None)
+        if _is_ucm_reset_managed(cache):
+            blockers = _ucm_reset_blockers(cache)
+            ready = int(not blockers)
+            all_reduce = getattr(cache, "_all_reduce_attn_groups", None)
+            if callable(all_reduce):
+                verdict = torch.tensor([ready], dtype=torch.int, device="cpu")
+                all_reduce(verdict, torch.distributed.ReduceOp.MIN)
+                ready = int(verdict[0].item())
+            if not ready:
+                logger.warning(
+                    "Cache not flushed because UCM PD still has active or unconfirmed state: %s",
+                    blockers or "blocked on peer rank",
+                )
+                return False
+        return original_flush_cache(scheduler, *args, **kwargs)
+
     offload_nodes._ucm_pd = True
     UnifiedCacheLinkerWrapper.match = linker_match
     UnifiedCacheLinkerWrapper.offload_nodes = offload_nodes
@@ -116,3 +186,5 @@ def apply():
     UnifiedRadixCache.release_host_resources = release_host_resources
     decode_schedule_batch_mixin.maybe_cache_unfinished_req = cache_prebuilt
     decode.DecodePreallocQueue._send_kv_metadata = send_kv_metadata
+    scheduler_cls.is_fully_idle = is_fully_idle
+    scheduler_cls.flush_cache = flush_cache

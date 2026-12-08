@@ -300,5 +300,136 @@ class DecodeIntegrationTest(unittest.TestCase):
         self.wrapper.prefetch.assert_not_called()
 
 
+class FlushCacheGuardTest(unittest.TestCase):
+    def setUp(self):
+        class Wrapper:
+            match = Mock()
+            offload_nodes = Mock(_ucm_pd=False)
+            reset = Mock()
+
+        class RadixCache:
+            insert = Mock()
+            release_host_resources = Mock()
+
+        class PreallocQueue:
+            _send_kv_metadata = Mock()
+
+        class Scheduler:
+            def __init__(self, tree_cache, idle=True):
+                self.tree_cache = tree_cache
+                self._idle = idle
+                self.flushed = 0
+
+            def is_fully_idle(self, for_health_check=False, ignore_waiting=False):
+                return self._idle
+
+            def flush_cache(self, empty_cache=True):
+                if self.is_fully_idle():
+                    self.tree_cache.reset()
+                    self.flushed += 1
+                    return True
+                return False
+
+        self.patch_module = load_source(
+            "ucm/integration/sglang/patch/v0521/decode_prefetch_patch.py",
+            ContextVar=ContextVar,
+            wraps=wraps,
+        )
+        self.patch_module.__package__ = "ucm.integration.sglang.patch.v0521"
+        fake_torch = SimpleNamespace(
+            tensor=lambda values, **_: np.array(values, dtype=int),
+            int=int,
+            distributed=SimpleNamespace(ReduceOp=SimpleNamespace(MIN="min")),
+        )
+        disagg = ModuleType("sglang.srt.disaggregation")
+        disagg.decode = SimpleNamespace(DecodePreallocQueue=PreallocQueue)
+        disagg.decode_schedule_batch_mixin = SimpleNamespace(
+            maybe_cache_unfinished_req=Mock()
+        )
+        disagg_utils = ModuleType("sglang.srt.disaggregation.utils")
+        disagg_utils.DisaggregationMode = SimpleNamespace(DECODE="decode")
+        managers = ModuleType("sglang.srt.managers")
+        managers.scheduler = SimpleNamespace(Scheduler=Scheduler)
+        with patch.dict(
+            sys.modules,
+            {
+                "torch": fake_torch,
+                disagg.__name__: disagg,
+                disagg_utils.__name__: disagg_utils,
+                managers.__name__: managers,
+                "sglang.srt.mem_cache.unified_cache.unified_cache_linker": SimpleNamespace(
+                    UnifiedCacheLinkerWrapper=Wrapper
+                ),
+                "sglang.srt.mem_cache.unified_radix_cache": SimpleNamespace(
+                    UnifiedRadixCache=RadixCache
+                ),
+                self.patch_module.__package__ + ".pd_conn": SimpleNamespace(
+                    UcmKVReceiver=object
+                ),
+            },
+        ):
+            self.patch_module.apply()
+        self.Scheduler = Scheduler
+
+    def _make_cache(self, *, request_status=None, decode_rooms=None, prefetches=None, quarantine=None):
+        manager = SimpleNamespace(
+            request_status=dict(request_status or {}),
+            decode_rooms=dict(decode_rooms or {}),
+        )
+        wrapper = SimpleNamespace(
+            _ucm_prefetches=dict(prefetches or {}),
+            _ucm_prefetch_quarantine=list(quarantine or []),
+        )
+        cache = Mock(
+            _ucm_pd_manager=manager,
+            linker=wrapper,
+        )
+        return cache
+
+    def test_flush_rejects_safely_with_live_pd_rooms(self):
+        cache = self._make_cache(request_status={1: "failed"}, decode_rooms={1: "room"})
+        sched = self.Scheduler(cache)
+        self.assertFalse(sched.is_fully_idle())
+        self.assertTrue(sched.is_fully_idle(for_health_check=True))
+        with self.assertLogs(self.patch_module.logger, level="WARNING"):
+            self.assertFalse(sched.flush_cache())
+        cache.reset.assert_not_called()
+        self.assertEqual(sched.flushed, 0)
+
+    def test_flush_rejects_safely_with_quarantined_prefetch(self):
+        cache = self._make_cache(quarantine=[np.arange(4)])
+        sched = self.Scheduler(cache)
+        self.assertFalse(sched.is_fully_idle())
+        with self.assertLogs(self.patch_module.logger, level="WARNING"):
+            self.assertFalse(sched.flush_cache())
+        cache.reset.assert_not_called()
+
+    def test_flush_rejects_when_peer_rank_is_blocked(self):
+        cache = self._make_cache()
+        cache._all_reduce_attn_groups.side_effect = lambda values, _: values.fill(0)
+        sched = self.Scheduler(cache)
+        self.assertTrue(sched.is_fully_idle())
+        with self.assertLogs(self.patch_module.logger, level="WARNING"):
+            self.assertFalse(sched.flush_cache())
+        cache._all_reduce_attn_groups.assert_called_once()
+        cache.reset.assert_not_called()
+
+    def test_flush_succeeds_when_all_ranks_clear(self):
+        cache = self._make_cache()
+        sched = self.Scheduler(cache)
+        self.assertTrue(sched.is_fully_idle())
+        self.assertTrue(sched.flush_cache())
+        cache._all_reduce_attn_groups.assert_called_once()
+        cache.reset.assert_called_once()
+        self.assertEqual(sched.flushed, 1)
+
+    def test_non_ucm_cache_skips_collective(self):
+        cache = Mock(_ucm_pd_manager=None, linker=None)
+        sched = self.Scheduler(cache)
+        self.assertTrue(sched.flush_cache())
+        cache._all_reduce_attn_groups.assert_not_called()
+        cache.reset.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

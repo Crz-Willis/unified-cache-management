@@ -24,6 +24,7 @@
 #include "fake_trans_provider.h"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -48,8 +49,14 @@ namespace {
 
 constexpr std::uint16_t kCqeSuccess = 0x000;
 constexpr std::uint16_t kCqeInternalError = 0x006;
+constexpr std::uint16_t kCqeWriteFault = 0x280;
+constexpr std::uint16_t kCqeUnrecoveredReadError = 0x281;
+constexpr std::uint16_t kCqeKeyNotExist = 0x701;
+constexpr std::uint16_t kCqeResourceBusy = 0x731;
 constexpr std::uint16_t kCqeCheckResultBuffer = 0x732;
 constexpr std::uint8_t kBatchEntryOk = 0x0;
+constexpr std::uint8_t kBatchEntryRetryAdvised = 0x1;
+constexpr std::uint8_t kBatchEntryNoRetryAdvised = 0x2;
 constexpr std::uint8_t kBatchEntryKeyNotFound = 0x3;
 constexpr std::uint8_t kDeleteEntryOk = 0x0;
 constexpr std::uint8_t kDeleteEntryFailed = 0x1;
@@ -57,6 +64,26 @@ constexpr std::uint8_t kExistEntryNotExist = 0x0;
 constexpr std::uint8_t kExistEntryExist = 0x1;
 constexpr std::uint32_t kExistSeekControlMask = 1U << 16;
 constexpr std::size_t kKeyLockCount = 256;
+
+bool IsRetryableIoErrno(int err)
+{
+    switch (err) {
+        case EMFILE:
+        case ENFILE:
+        case EAGAIN:
+        case EBUSY:
+        case EINTR:
+        case ETIMEDOUT:
+        case ENOTCONN:
+        case ECONNRESET:
+        case EPIPE:
+#ifdef ESTALE
+        case ESTALE:
+#endif
+            return true;
+        default: return false;
+    }
+}
 
 std::array<std::shared_mutex, kKeyLockCount> g_keyMutexes;
 
@@ -388,14 +415,40 @@ Status FakeTransProvider::ResolveLocalAddress(const void* providerAddr, std::siz
                          "fake backend IO buffer is not registered");
 }
 
-bool FakeTransProvider::StoreBytes(NodeId nodeId, const BinaryKey& key, std::uint32_t offset,
-                                   std::uint64_t addr, std::uint32_t length)
+std::uint8_t FakeTransProvider::ToBatchEntryStatus(FakeIoError error)
+{
+    switch (error) {
+        case FakeIoError::kOk: return kBatchEntryOk;
+        case FakeIoError::kKeyNotFound: return kBatchEntryKeyNotFound;
+        case FakeIoError::kRetryableIo: return kBatchEntryRetryAdvised;
+        case FakeIoError::kFatalIo:
+        case FakeIoError::kInternal: return kBatchEntryNoRetryAdvised;
+    }
+    return kBatchEntryNoRetryAdvised;
+}
+
+std::uint16_t FakeTransProvider::ToSingleCqeStatus(FakeIoError error, bool isRead)
+{
+    switch (error) {
+        case FakeIoError::kOk: return kCqeSuccess;
+        case FakeIoError::kKeyNotFound: return kCqeKeyNotExist;
+        case FakeIoError::kRetryableIo: return kCqeResourceBusy;
+        case FakeIoError::kFatalIo: return isRead ? kCqeUnrecoveredReadError : kCqeWriteFault;
+        case FakeIoError::kInternal: return kCqeInternalError;
+    }
+    return kCqeInternalError;
+}
+
+FakeTransProvider::FakeIoError FakeTransProvider::StoreBytes(NodeId nodeId, const BinaryKey& key,
+                                                             std::uint32_t offset,
+                                                             std::uint64_t addr,
+                                                             std::uint32_t length)
 {
     std::unique_lock<std::shared_mutex> keyLock(KeyMutex(key));
     if (trans_ == nullptr) {
         KV_ERROR("ASU fake backend trans not initialized nodeId={} key={} addr={} length={}.",
                  nodeId, CacheKeyToHex(key), addr, length);
-        return false;
+        return FakeIoError::kInternal;
     }
     std::vector<char> buffer(length);
     const auto copyStatus =
@@ -405,48 +458,79 @@ bool FakeTransProvider::StoreBytes(NodeId nodeId, const BinaryKey& key, std::uin
             "ASU fake backend device-to-host copy failed nodeId={} key={} addr={} length={} "
             "message={}.",
             nodeId, CacheKeyToHex(key), addr, length, copyStatus.message);
-        return false;
+        return FakeIoError::kInternal;
     }
 
-    std::filesystem::create_directories(AsuRoot(config_.storePath, nodeId));
+    std::error_code dirError;
+    std::filesystem::create_directories(AsuRoot(config_.storePath, nodeId), dirError);
+    if (dirError) {
+        KV_ERROR("ASU fake backend failed to create store dir nodeId={} key={} errno={} ({}).",
+                 nodeId, CacheKeyToHex(key), dirError.value(), dirError.message());
+        return IsRetryableIoErrno(dirError.value()) ? FakeIoError::kRetryableIo
+                                                    : FakeIoError::kFatalIo;
+    }
     const auto path = KeyPath(config_.storePath, nodeId, key);
+    errno = 0;
     std::fstream output(path, std::ios::binary | std::ios::in | std::ios::out);
     if (!output) {
         // Create the file without truncating data written by another rank.
+        errno = 0;
         std::ofstream create(path, std::ios::binary | std::ios::app);
         create.close();
+        errno = 0;
         output.open(path, std::ios::binary | std::ios::in | std::ios::out);
     }
     if (!output) {
-        KV_ERROR("ASU fake backend failed to open store file nodeId={} key={} path={}.", nodeId,
-                 CacheKeyToHex(key), path.string());
-        return false;
+        const int err = errno;
+        KV_ERROR(
+            "ASU fake backend failed to open store file nodeId={} key={} path={} errno={} ({}).",
+            nodeId, CacheKeyToHex(key), path.string(), err, std::strerror(err));
+        return IsRetryableIoErrno(err) ? FakeIoError::kRetryableIo : FakeIoError::kFatalIo;
     }
+    errno = 0;
     output.seekp(static_cast<std::streamoff>(offset), std::ios::beg);
     if (!output) {
-        KV_ERROR("ASU fake backend failed to seek store file nodeId={} key={} path={} offset={}.",
-                 nodeId, CacheKeyToHex(key), path.string(), offset);
-        return false;
+        const int err = errno;
+        KV_ERROR(
+            "ASU fake backend failed to seek store file nodeId={} key={} path={} offset={} "
+            "errno={} ({}).",
+            nodeId, CacheKeyToHex(key), path.string(), offset, err, std::strerror(err));
+        return IsRetryableIoErrno(err) ? FakeIoError::kRetryableIo : FakeIoError::kFatalIo;
     }
+    errno = 0;
     output.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-    return output.good();
+    if (!output.good()) {
+        const int err = errno;
+        KV_ERROR(
+            "ASU fake backend failed to write store file nodeId={} key={} path={} offset={} "
+            "length={} errno={} ({}).",
+            nodeId, CacheKeyToHex(key), path.string(), offset, length, err, std::strerror(err));
+        return IsRetryableIoErrno(err) ? FakeIoError::kRetryableIo : FakeIoError::kFatalIo;
+    }
+    return FakeIoError::kOk;
 }
 
-bool FakeTransProvider::LoadBytes(NodeId nodeId, const BinaryKey& key, std::uint32_t offset,
-                                  std::uint64_t addr, std::uint32_t length)
+FakeTransProvider::FakeIoError FakeTransProvider::LoadBytes(NodeId nodeId, const BinaryKey& key,
+                                                            std::uint32_t offset,
+                                                            std::uint64_t addr,
+                                                            std::uint32_t length)
 {
     std::shared_lock<std::shared_mutex> keyLock(KeyMutex(key));
     if (trans_ == nullptr) {
         KV_ERROR("ASU fake backend trans not initialized nodeId={} key={} addr={} length={}.",
                  nodeId, CacheKeyToHex(key), addr, length);
-        return false;
+        return FakeIoError::kInternal;
     }
     const auto path = KeyPath(config_.storePath, nodeId, key);
+    errno = 0;
     std::ifstream input(path, std::ios::binary);
     if (!input) {
-        KV_ERROR("ASU fake backend failed to open load file nodeId={} key={} path={}.", nodeId,
-                 CacheKeyToHex(key), path.string());
-        return false;
+        const int err = errno;
+        KV_ERROR(
+            "ASU fake backend failed to open load file nodeId={} key={} path={} errno={} ({}).",
+            nodeId, CacheKeyToHex(key), path.string(), err, std::strerror(err));
+        if (err == ENOENT) { return FakeIoError::kKeyNotFound; }
+        return IsRetryableIoErrno(err) ? FakeIoError::kRetryableIo : FakeIoError::kFatalIo;
     }
     std::vector<char> buffer(length, 0);
     input.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
@@ -464,9 +548,9 @@ bool FakeTransProvider::LoadBytes(NodeId nodeId, const BinaryKey& key, std::uint
             "ASU fake backend host-to-device copy failed nodeId={} key={} addr={} length={} "
             "message={}.",
             nodeId, CacheKeyToHex(key), addr, length, copyStatus.message);
-        return false;
+        return FakeIoError::kInternal;
     }
-    return true;
+    return FakeIoError::kOk;
 }
 
 bool FakeTransProvider::DeleteKey(NodeId nodeId, const BinaryKey& key)
@@ -492,10 +576,8 @@ Status FakeTransProvider::CompleteStore(NodeId nodeId, const std::uint32_t* requ
     const auto bufferLength = request[8] & 0xFFFFFF;
     const auto offset = request[10];
     const auto key = ReadKey(request + 12);
-    const auto status = StoreBytes(nodeId, key, offset, bufferAddr, bufferLength)
-                            ? kCqeSuccess
-                            : kCqeCheckResultBuffer;
-    PackCqeHeader(flagBuffer, cid, status);
+    const auto error = StoreBytes(nodeId, key, offset, bufferAddr, bufferLength);
+    PackCqeHeader(flagBuffer, cid, ToSingleCqeStatus(error, /*isRead=*/false));
     return Status::OK();
 }
 
@@ -507,10 +589,8 @@ Status FakeTransProvider::CompleteRetrieve(NodeId nodeId, const std::uint32_t* r
     const auto bufferLength = request[8] & 0xFFFFFF;
     const auto offset = request[10];
     const auto key = ReadKey(request + 12);
-    const auto status = LoadBytes(nodeId, key, offset, bufferAddr, bufferLength)
-                            ? kCqeSuccess
-                            : kCqeCheckResultBuffer;
-    PackCqeHeader(flagBuffer, cid, status);
+    const auto error = LoadBytes(nodeId, key, offset, bufferAddr, bufferLength);
+    PackCqeHeader(flagBuffer, cid, ToSingleCqeStatus(error, /*isRead=*/true));
     return Status::OK();
 }
 
@@ -524,9 +604,9 @@ Status FakeTransProvider::CompleteBatchStore(NodeId nodeId, const std::uint32_t*
     const auto entries = ReadBatchEntries(request, batchNumber);
     for (std::size_t index = 0; index < entries.size(); ++index) {
         const auto& entry = entries[index];
-        if (!StoreBytes(nodeId, entry.key, entry.offset, entry.bufferAddr, entry.length)) {
-            results[index] = kBatchEntryKeyNotFound;
-        }
+        const auto error =
+            StoreBytes(nodeId, entry.key, entry.offset, entry.bufferAddr, entry.length);
+        results[index] = ToBatchEntryStatus(error);
     }
 
     const auto allOk = std::all_of(results.begin(), results.end(),
@@ -547,9 +627,9 @@ Status FakeTransProvider::CompleteBatchRetrieve(NodeId nodeId, const std::uint32
     const auto entries = ReadBatchEntries(request, batchNumber);
     for (std::size_t index = 0; index < entries.size(); ++index) {
         const auto& entry = entries[index];
-        if (!LoadBytes(nodeId, entry.key, entry.offset, entry.bufferAddr, entry.length)) {
-            results[index] = kBatchEntryKeyNotFound;
-        }
+        const auto error =
+            LoadBytes(nodeId, entry.key, entry.offset, entry.bufferAddr, entry.length);
+        results[index] = ToBatchEntryStatus(error);
     }
 
     const auto allOk = std::all_of(results.begin(), results.end(),

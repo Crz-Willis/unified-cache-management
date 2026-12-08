@@ -91,10 +91,21 @@ private:
     Status ResolveLocalAddress(const void* providerAddr, std::size_t size, void*& localAddr);
     void ProcessIoTask(IoTask& task);
 
-    bool StoreBytes(NodeId nodeId, const BinaryKey& key, std::uint32_t offset, std::uint64_t addr,
-                    std::uint32_t length);
-    bool LoadBytes(NodeId nodeId, const BinaryKey& key, std::uint32_t offset, std::uint64_t addr,
-                   std::uint32_t length);
+    enum class FakeIoError {
+        kOk,
+        kKeyNotFound,
+        kRetryableIo,
+        kFatalIo,
+        kInternal,
+    };
+
+    static std::uint8_t ToBatchEntryStatus(FakeIoError error);
+    static std::uint16_t ToSingleCqeStatus(FakeIoError error, bool isRead);
+
+    FakeIoError StoreBytes(NodeId nodeId, const BinaryKey& key, std::uint32_t offset,
+                           std::uint64_t addr, std::uint32_t length);
+    FakeIoError LoadBytes(NodeId nodeId, const BinaryKey& key, std::uint32_t offset,
+                          std::uint64_t addr, std::uint32_t length);
     bool DeleteKey(NodeId nodeId, const BinaryKey& key);
     bool ExistsKey(NodeId nodeId, const BinaryKey& key);
     Status CompleteStore(NodeId nodeId, const std::uint32_t* request, std::uint32_t* flagBuffer);

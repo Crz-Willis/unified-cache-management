@@ -572,7 +572,9 @@ class UcmDirectStoreAdapter:
     ) -> list[bytes]:
         keys = transfer.page_keys if page_keys is None else page_keys
         store_group = transfer.store_group
-        if self._shared_dsa_layout is not None and self._identity.get("dsa_layer_split"):
+        if self._shared_dsa_layout is not None and self._identity.get(
+            "dsa_layer_split"
+        ):
             # Match the group name of the full-replica DSA pool in the key.
             _, _, store_group = self._shared_dsa_layout
         prefix = f"{self._block_identity_prefix}|{store_group}|"
@@ -818,7 +820,9 @@ class UcmDirectStoreAdapter:
         # Layerwise GET and PUT share the layout, IDs and lazy address builder.
         return self.prepare_load(transfers)
 
-    def _log_shared_dsa_keys(self, item: _PreparedStoreTransfer, operation: str) -> None:
+    def _log_shared_dsa_keys(
+        self, item: _PreparedStoreTransfer, operation: str
+    ) -> None:
         if (
             self._shared_dsa_layout is None
             or operation in self._logged_shared_dsa_key_ops
@@ -1039,7 +1043,9 @@ class UcmDirectStoreAdapter:
                 logger.exception("UCM Check failed before draining a transfer")
             try:
                 self.wait([task])
-            except Exception as error:  # noqa: BLE001 - finish draining remaining handles
+            except (
+                Exception
+            ) as error:  # noqa: BLE001 - finish draining remaining handles
                 failure = error
         if failure is not None:
             raise UnquiescedTransferError("UCM I/O quiescence is unknown") from failure

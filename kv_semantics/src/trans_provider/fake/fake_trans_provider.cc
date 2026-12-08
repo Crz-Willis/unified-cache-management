@@ -477,8 +477,9 @@ FakeTransProvider::FakeIoError FakeTransProvider::StoreBytes(NodeId nodeId, cons
     }
     if (!output) {
         const int err = errno;
-        KV_ERROR("ASU fake backend failed to open store file nodeId={} key={} path={} errno={} ({}).",
-                 nodeId, CacheKeyToHex(key), path.string(), err, std::strerror(err));
+        KV_ERROR(
+            "ASU fake backend failed to open store file nodeId={} key={} path={} errno={} ({}).",
+            nodeId, CacheKeyToHex(key), path.string(), err, std::strerror(err));
         return IsRetryableIoErrno(err) ? FakeIoError::kRetryableIo : FakeIoError::kFatalIo;
     }
     errno = 0;
@@ -520,8 +521,9 @@ FakeTransProvider::FakeIoError FakeTransProvider::LoadBytes(NodeId nodeId, const
     std::ifstream input(path, std::ios::binary);
     if (!input) {
         const int err = errno;
-        KV_ERROR("ASU fake backend failed to open load file nodeId={} key={} path={} errno={} ({}).",
-                 nodeId, CacheKeyToHex(key), path.string(), err, std::strerror(err));
+        KV_ERROR(
+            "ASU fake backend failed to open load file nodeId={} key={} path={} errno={} ({}).",
+            nodeId, CacheKeyToHex(key), path.string(), err, std::strerror(err));
         if (err == ENOENT) { return FakeIoError::kKeyNotFound; }
         return IsRetryableIoErrno(err) ? FakeIoError::kRetryableIo : FakeIoError::kFatalIo;
     }
@@ -597,8 +599,8 @@ Status FakeTransProvider::CompleteBatchStore(NodeId nodeId, const std::uint32_t*
     const auto entries = ReadBatchEntries(request, batchNumber);
     for (std::size_t index = 0; index < entries.size(); ++index) {
         const auto& entry = entries[index];
-        const auto error = StoreBytes(nodeId, entry.key, entry.offset, entry.bufferAddr,
-                                      entry.length);
+        const auto error =
+            StoreBytes(nodeId, entry.key, entry.offset, entry.bufferAddr, entry.length);
         results[index] = ToBatchEntryStatus(error);
     }
 
@@ -620,8 +622,8 @@ Status FakeTransProvider::CompleteBatchRetrieve(NodeId nodeId, const std::uint32
     const auto entries = ReadBatchEntries(request, batchNumber);
     for (std::size_t index = 0; index < entries.size(); ++index) {
         const auto& entry = entries[index];
-        const auto error = LoadBytes(nodeId, entry.key, entry.offset, entry.bufferAddr,
-                                     entry.length);
+        const auto error =
+            LoadBytes(nodeId, entry.key, entry.offset, entry.bufferAddr, entry.length);
         results[index] = ToBatchEntryStatus(error);
     }
 

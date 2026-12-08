@@ -363,15 +363,21 @@ class FlushCacheGuardTest(unittest.TestCase):
                 "sglang.srt.mem_cache.unified_radix_cache": SimpleNamespace(
                     UnifiedRadixCache=RadixCache
                 ),
-                self.patch_module.__package__ + ".pd_conn": SimpleNamespace(
-                    UcmKVReceiver=object
-                ),
+                self.patch_module.__package__
+                + ".pd_conn": SimpleNamespace(UcmKVReceiver=object),
             },
         ):
             self.patch_module.apply()
         self.Scheduler = Scheduler
 
-    def _make_cache(self, *, request_status=None, decode_rooms=None, prefetches=None, quarantine=None):
+    def _make_cache(
+        self,
+        *,
+        request_status=None,
+        decode_rooms=None,
+        prefetches=None,
+        quarantine=None,
+    ):
         manager = SimpleNamespace(
             request_status=dict(request_status or {}),
             decode_rooms=dict(decode_rooms or {}),

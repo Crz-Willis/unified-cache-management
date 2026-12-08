@@ -1266,10 +1266,14 @@ class UcmDirectLinker(UnifiedCacheLinker):
             try:
                 prerequisite_handle = self._wait_transfer_events(ready_events)
                 pending.transfers = self._page_transfers(expanded, for_io=True)
-                protect_source = task.future is not None or self.protect_pc_write_sources
+                protect_source = (
+                    task.future is not None or self.protect_pc_write_sources
+                )
                 quiescence = {"require_quiescence": True} if protect_source else {}
                 pending.tasks = self.adapter.submit_offload(
-                    pending.transfers, prerequisite_handle=prerequisite_handle, **quiescence
+                    pending.transfers,
+                    prerequisite_handle=prerequisite_handle,
+                    **quiescence,
                 )
                 if layer_split:
                     if not logged_completion and pending.tasks:
@@ -1424,7 +1428,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         ]
                     for receipt in receipts:
                         if receipt is not None:
-                            _complete_transfer_future(receipt, pending.result, pending.error)
+                            _complete_transfer_future(
+                                receipt, pending.result, pending.error
+                            )
                 if pending.future is None:
                     self._offload_results.put(pending.error or pending.result)
                 else:

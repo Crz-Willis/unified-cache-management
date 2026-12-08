@@ -153,7 +153,9 @@ class OffloadWorkerTest(unittest.TestCase):
         with self.assertLogs(linker_module.logger, level="ERROR"):
             self.obj._offload_queue.put(
                 linker_module._OffloadWork(
-                    ["A"], [types.SimpleNamespace(synchronize=lambda: None)], pc_keys=("A",)
+                    ["A"],
+                    [types.SimpleNamespace(synchronize=lambda: None)],
+                    pc_keys=("A",),
                 )
             )
             with self.assertRaises(linker_module.UnquiescedTransferError):

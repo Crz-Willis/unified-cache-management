@@ -6,6 +6,7 @@ import threading
 import time
 import types
 import unittest
+import unittest.mock
 from concurrent.futures import Future
 
 from common.sglang_utils import linker_module
@@ -354,6 +355,156 @@ class OffloadWorkerTest(unittest.TestCase):
         self.enqueue("B")
         self.assertTrue(self.submitted["B"].wait(2))
         # Cleanup completes the tasks, calls reset/close and checks both joins.
+
+
+class LayerwisePdSaveTest(unittest.TestCase):
+    def _make_layerwise_linker(self, layers=(0, 1, 2)):
+        from dataclasses import dataclass
+
+        import numpy as np
+
+        @dataclass
+        class _Transfer:
+            name: object
+            keys: list
+            device_indices: object = None
+            host_indices: object = None
+
+        obj = object.__new__(linker_module.UcmLayerWiseLinker)
+        obj.page_size = 2
+        obj._tp_rank = 0
+        obj._attn_cp_rank = 0
+        obj._save_owner = True
+        obj._save_layers = frozenset(layers)
+        obj._accept_saves = True
+        obj._log_put_timing = False
+        obj.saver = linker_module.LayerwiseSaver(obj)
+        obj.save_plans = {}
+        obj._save_lock = threading.Lock()
+        obj._page_receipts = {}
+        obj._saved_page_keys = {}
+        obj._pinned_pages = set()
+        obj._deferred_free = set()
+        obj._expand = lambda transfers, **kwargs: [
+            _Transfer(
+                name=t.name,
+                keys=list(t.keys),
+                host_indices=t.device_indices,
+            )
+            for t in transfers
+        ]
+        obj._Transfer = _Transfer
+        obj._np = np
+        return obj
+
+    def test_pd_tail_pinned_without_pc_receipt_and_grouped_layer_callbacks(self):
+        import numpy as np
+
+        obj = self._make_layerwise_linker(layers=(0, 1, 2))
+        full_transfer = obj._Transfer(
+            name=linker_module.PoolName.KV,
+            keys=["k_full"],
+            device_indices=np.array([2, 3], dtype=np.int64),
+        )
+        tail_transfer = obj._Transfer(
+            name=linker_module.PoolName.KV,
+            keys=["pd_tmp_99_tail"],
+            device_indices=np.array([4, 5], dtype=np.int64),
+        )
+        binding = linker_module._PdChunkBinding(
+            room=99,
+            chunk_id=0,
+            start_page=0,
+            keys=["k_full", "pd_tmp_99_tail"],
+            has_tail=True,
+            is_last=True,
+            layer_group_size=2,
+        )
+        notified = []
+
+        def on_layers_ready(b, layers, ok, err):
+            notified.append((b.room, b.chunk_id, list(layers), ok, err))
+
+        with unittest.mock.patch.object(
+            linker_module,
+            "torch",
+            types.SimpleNamespace(cat=lambda parts: np.concatenate(parts)),
+        ):
+            save_idx = obj.begin_layerwise_save(
+                [full_transfer],
+                pd_tail_transfers=[tail_transfer],
+                pd_bindings=[binding],
+                on_layers_ready=on_layers_ready,
+            )
+        self.assertEqual(save_idx, 0)
+        # Full page enters PC receipts & pins; tail page enters pins ONLY.
+        self.assertIn("k_full", obj._page_receipts)
+        self.assertNotIn("pd_tmp_99_tail", obj._page_receipts)
+        self.assertEqual(obj._pinned_pages, {1, 2})
+        self.assertIs(binding.completion, obj.save_plans[save_idx].completion)
+
+        plan = obj.save_plans[save_idx]
+        plan.queued_layers.update((0, 1, 2))
+        plan.outstanding = 3
+        obj._finish_save_layer(save_idx, True, layer_id=0)
+        self.assertEqual(notified, [])
+        obj._finish_save_layer(save_idx, True, layer_id=1)
+        self.assertEqual(notified, [(99, 0, [0, 1], True, None)])
+        # Final layer flushes remaining buffer even though len < layer_group_size.
+        obj._finish_save_layer(save_idx, True, layer_id=2)
+        self.assertEqual(
+            notified,
+            [(99, 0, [0, 1], True, None), (99, 0, [2], True, None)],
+        )
+        self.assertFalse(binding.completion.done())
+        obj.finish_forward(save_idx, True)
+        self.assertTrue(binding.completion.result(timeout=1))
+
+    def test_layer_failure_notifies_once_and_waits_for_remaining_layers_to_drain(self):
+        import numpy as np
+
+        obj = self._make_layerwise_linker(layers=(0, 1))
+        tail_transfer = types.SimpleNamespace(
+            name=linker_module.PoolName.KV,
+            keys=["pd_tmp_77_tail"],
+            device_indices=np.array([6, 7], dtype=np.int64),
+        )
+        binding = linker_module._PdChunkBinding(
+            room=77,
+            chunk_id=0,
+            start_page=0,
+            keys=["pd_tmp_77_tail"],
+            has_tail=True,
+            is_last=True,
+            layer_group_size=1,
+        )
+        notified = []
+        save_idx = obj.begin_layerwise_save(
+            [],
+            pd_tail_transfers=[tail_transfer],
+            pd_bindings=[binding],
+            on_layers_ready=lambda b, layers, ok, err: notified.append(
+                (b.room, list(layers), ok, type(err).__name__ if err else None)
+            ),
+        )
+        plan = obj.save_plans[save_idx]
+        plan.queued_layers.update((0, 1))
+        plan.outstanding = 2
+        obj.finish_forward(save_idx, True)
+
+        # Layer 0 fails with deterministic error; layer 1 is still in flight.
+        obj._finish_save_layer(save_idx, False, layer_id=0)
+        self.assertEqual(len(notified), 1)
+        self.assertFalse(notified[0][2])
+        # Completion MUST wait for layer 1 to drain (PR #1918 quiescence rule).
+        self.assertFalse(binding.completion.done())
+
+        # Layer 1 drains with UnquiescedTransferError -> error propagates.
+        err = linker_module.UnquiescedTransferError("stuck")
+        obj._finish_save_layer(save_idx, False, error=err, layer_id=1)
+        self.assertEqual(len(notified), 1)
+        with self.assertRaises(linker_module.UnquiescedTransferError):
+            binding.completion.result(timeout=1)
 
 
 if __name__ == "__main__":

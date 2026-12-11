@@ -36,6 +36,18 @@ class _CachePut:
 
         page_size = self.cache.page_size
         requests, slices = [], []
+        pd_mgr = getattr(self.cache, "_ucm_pd_manager", None)
+        pd_layerwise_active = (
+            pd_mgr is not None
+            and getattr(self.linker, "pd_layerwise_mode", "none") == "pipeline"
+            and callable(getattr(pd_mgr, "prebind_prefill_chunk", None))
+            and getattr(pd_mgr, "is_layerwise_prefill_writer", lambda: False)()
+        )
+        pd_tail_keys = []
+        pd_tail_slot_slices = []
+        pending_bindings = []
+        seen_new_keys = set()
+
         prefill_count = len(batch.reqs) - len(batch.decoding_reqs or ())
         for req, start, end in zip(
             batch.reqs[:prefill_count],
@@ -51,28 +63,128 @@ class _CachePut:
                 is_bigram=self.cache.tree_core.is_eagle,
             )
             last = min(end, len(key)) // page_size
-            if first >= last:
+            hashes = (
+                get_storage_hash_str(
+                    key[: last * page_size], None, page_size=page_size
+                )
+                if last > 0
+                else []
+            )
+            if first < last:
+                requests.append(hashes[first:last])
+                slices.append(
+                    self.cache.req_to_token_pool.req_to_token[
+                        req.kv.req_pool_idx, first * page_size : last * page_size
+                    ]
+                )
+
+            if not pd_layerwise_active:
                 continue
-            hashes = get_storage_hash_str(
-                key[: last * page_size], None, page_size=page_size
+            sender = getattr(req, "disagg_kv_sender", None)
+            room = getattr(sender, "bootstrap_room", None)
+            room_state = pd_mgr.prefill_rooms.get(room) if room is not None else None
+            if (
+                room_state is None
+                or room_state.aborted
+                or getattr(room_state, "layerwise_mode", "none") != "pipeline"
+                or room_state.prefix is None
+                or getattr(req, "pending_bootstrap", False)
+            ):
+                continue
+
+            prefix_pages = room_state.prefix // page_size
+            total_prompt_len = len(req.origin_input_ids)
+            is_last_chunk = end >= total_prompt_len
+            next_abs_page = prefix_pages + room_state.planned_pages
+            if first > next_abs_page:
+                hit_end = min(first, len(hashes))
+                if hit_end > next_abs_page:
+                    pd_mgr.enqueue_hit_prefix_chunk(
+                        room,
+                        start=room_state.planned_pages,
+                        keys=list(hashes[next_abs_page:hit_end]),
+                    )
+
+            pd_first = max(first, prefix_pages + room_state.planned_pages)
+            pd_full_keys = list(hashes[pd_first:last]) if pd_first < last else []
+            has_tail = bool(is_last_chunk and total_prompt_len % page_size != 0)
+            if not pd_full_keys and not has_tail:
+                continue
+            # If any full key is already owned by another in-flight plan or duplicate
+            # request in this batch, skip prebinding so UcmKVSender.send() falls back
+            # to wait_pc_keys() cleanly without premature KV_LAYER_READY.
+            if any(
+                k in self.linker._page_receipts or k in seen_new_keys
+                for k in pd_full_keys
+            ):
+                continue
+            seen_new_keys.update(pd_full_keys)
+            pd_keys = list(pd_full_keys)
+            if has_tail:
+                tail_key = f"pd_tmp_{room}_tail"
+                tail_tok = last * page_size
+                pd_tail_keys.append(tail_key)
+                pd_tail_slot_slices.append(
+                    self.cache.req_to_token_pool.req_to_token[
+                        req.kv.req_pool_idx, tail_tok : tail_tok + 1
+                    ]
+                )
+                pd_keys.append(tail_key)
+            pending_bindings.append(
+                (room, room_state.planned_pages, pd_keys, has_tail, is_last_chunk)
             )
-            requests.append(hashes[first:last])
-            slices.append(
-                self.cache.req_to_token_pool.req_to_token[
-                    req.kv.req_pool_idx, first * page_size : last * page_size
-                ]
-            )
-        if not slices:
+
+        if not slices and not pd_tail_slot_slices:
             return -1
-        # Pinning needs the physical page IDs on the scheduler. Reuse this
-        # single host snapshot when the offload worker builds the addresses.
-        slots = torch.cat(slices).cpu().split([part.numel() for part in slices])
-        return self.linker.begin_layerwise_save(
-            [
+
+        full_transfers = []
+        if slices:
+            # Pinning needs the physical page IDs on the scheduler. Reuse this
+            # single host snapshot when the offload worker builds the addresses.
+            slots = torch.cat(slices).cpu().split([part.numel() for part in slices])
+            full_transfers = [
                 PoolTransfer(PoolName.KV, device_indices=part, keys=keys)
                 for part, keys in zip(slots, requests, strict=True)
             ]
+
+        if not pending_bindings:
+            return self.linker.begin_layerwise_save(full_transfers)
+
+        pd_tail_transfers = []
+        if pd_tail_slot_slices:
+            tail_first_slots = torch.cat(pd_tail_slot_slices).cpu().tolist()
+            for tail_key, slot in zip(pd_tail_keys, tail_first_slots, strict=True):
+                page_start = (int(slot) // page_size) * page_size
+                tail_slots = torch.arange(
+                    page_start, page_start + page_size, dtype=torch.int64
+                )
+                pd_tail_transfers.append(
+                    PoolTransfer(
+                        PoolName.KV, device_indices=tail_slots, keys=[tail_key]
+                    )
+                )
+
+        bindings = [
+            pd_mgr.prebind_prefill_chunk(
+                room,
+                start=start_page,
+                keys=pd_keys,
+                has_tail=has_tail,
+                is_last=is_last_chunk,
+            )
+            for room, start_page, pd_keys, has_tail, is_last_chunk in pending_bindings
+        ]
+        save_index = self.linker.begin_layerwise_save(
+            full_transfers,
+            pd_tail_transfers=pd_tail_transfers,
+            pd_bindings=bindings,
+            on_layers_ready=pd_mgr.publish_layer_ready,
         )
+        if save_index < 0:
+            pd_mgr.rollback_prebound_chunks(bindings)
+            return -1
+        pd_mgr.attach_save_index(bindings, save_index)
+        return save_index
 
     def check_events(self):
         cache, wrapper, linker = self.cache, self.cache.linker, self.linker

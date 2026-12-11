@@ -1863,6 +1863,20 @@ class _LayerwisePutTiming:
 
 
 @dataclass
+class _PdChunkBinding:
+    room: int
+    chunk_id: int
+    start_page: int
+    keys: list[str]
+    has_tail: bool = False
+    is_last: bool = False
+    layer_group_size: int = 1
+    ready_buffer: list[int] = field(default_factory=list)
+    published_layers: set[int] = field(default_factory=set)
+    completion: Future[bool] | None = None
+
+
+@dataclass
 class _SavePlan:
     transfers: list[PoolTransfer]
     page_ids: set[int]
@@ -1875,6 +1889,9 @@ class _SavePlan:
     prepared: dict | None = None
     timing: _LayerwisePutTiming | None = None
     error: UnquiescedTransferError | None = None
+    pd_bindings: list[_PdChunkBinding] = field(default_factory=list)
+    on_layers_ready: Any = None
+    pd_failure_notified: bool = False
 
 
 class LayerwiseSaver:
@@ -1919,7 +1936,14 @@ class UcmLayerWiseLinker(UcmDirectLinker):
         )
         self.put_wait_thread.start()
 
-    def begin_layerwise_save(self, transfers: list[PoolTransfer]) -> int:
+    def begin_layerwise_save(
+        self,
+        transfers: list[PoolTransfer],
+        *,
+        pd_tail_transfers: list[PoolTransfer] | None = None,
+        pd_bindings: list[_PdChunkBinding] | None = None,
+        on_layers_ready: Any = None,
+    ) -> int:
         if not self._accept_saves:
             return -1
         timing = (
@@ -1957,6 +1981,16 @@ class UcmLayerWiseLinker(UcmDirectLinker):
                 for item in self._expand([selected]):
                     by_pool.setdefault(item.name, []).append(item)
 
+        # PD tail pages (pd_tmp_{room}_tail) are pinned for source protection
+        # and written layer-wise, but never enter PC _page_receipts.
+        for transfer in pd_tail_transfers or ():
+            slots = transfer.device_indices.reshape(-1, self.page_size)
+            page_ids = (slots[:, 0] // self.page_size).tolist()
+            new_pages.update(page_ids)
+            if self._save_owner:
+                for item in self._expand([transfer]):
+                    by_pool.setdefault(item.name, []).append(item)
+
         expanded = []
         merged_indices = {}
         for items in by_pool.values():
@@ -1982,6 +2016,9 @@ class UcmLayerWiseLinker(UcmDirectLinker):
         if not new_pages:
             return -1
 
+        bindings = list(pd_bindings) if pd_bindings else []
+        for binding in bindings:
+            binding.completion = completion
         self._pinned_pages.update(new_pages)
         self.saver.producer_index += 1
         index = self.saver.producer_index
@@ -1989,7 +2026,12 @@ class UcmLayerWiseLinker(UcmDirectLinker):
             if timing is not None:
                 timing.plan_s = time.perf_counter() - timing.started_at
             self.save_plans[index] = _SavePlan(
-                expanded, new_pages, completion, timing=timing
+                expanded,
+                new_pages,
+                completion,
+                timing=timing,
+                pd_bindings=bindings,
+                on_layers_ready=on_layers_ready,
             )
         return index
 
@@ -2033,10 +2075,34 @@ class UcmLayerWiseLinker(UcmDirectLinker):
         self._offload_queue.put(_LayerPut(index, layer_id, event, enqueued_at))
 
     def finish_forward(self, save_index: int, success: bool) -> None:
+        callbacks: list[tuple[_PdChunkBinding, list[int], bool, BaseException | None]] = (
+            []
+        )
         with self._save_lock:
             plan = self.save_plans[save_index]
             plan.forward_success = success
+            if (
+                not success
+                and self._save_owner
+                and plan.pd_bindings
+                and plan.on_layers_ready is not None
+                and not plan.pd_failure_notified
+            ):
+                plan.pd_failure_notified = True
+                err = RuntimeError("UCM layerwise prefill forward failed")
+                for binding in plan.pd_bindings:
+                    callbacks.append((binding, [], False, err))
             result = self._save_result(plan)
+            on_layers_ready = plan.on_layers_ready
+        for binding, layers, ok, err in callbacks:
+            try:
+                on_layers_ready(binding, layers, ok, err)
+            except Exception:
+                logger.exception(
+                    "UCM PD layerwise failure callback failed room=%s chunk=%s",
+                    binding.room,
+                    binding.chunk_id,
+                )
         if result is not None:
             self._publish_save_result(save_index, plan, result)
 
@@ -2056,14 +2122,59 @@ class UcmLayerWiseLinker(UcmDirectLinker):
         index: int,
         success: bool,
         error: UnquiescedTransferError | None = None,
+        *,
+        layer_id: int | None = None,
     ) -> None:
+        callbacks: list[tuple[_PdChunkBinding, list[int], bool, BaseException | None]] = (
+            []
+        )
         with self._save_lock:
             plan = self.save_plans[index]
             plan.failed |= not success
             if error is not None and plan.error is None:
                 plan.error = error
             plan.outstanding -= 1
+            if (
+                self._save_owner
+                and plan.pd_bindings
+                and plan.on_layers_ready is not None
+            ):
+                if success and not plan.failed and layer_id is not None:
+                    total_owned = len(self._save_layers)
+                    for binding in plan.pd_bindings:
+                        if layer_id in binding.published_layers:
+                            continue
+                        binding.ready_buffer.append(layer_id)
+                        total_ready = len(binding.published_layers) + len(
+                            binding.ready_buffer
+                        )
+                        if (
+                            len(binding.ready_buffer) >= binding.layer_group_size
+                            or total_ready >= total_owned
+                        ):
+                            flushed = list(binding.ready_buffer)
+                            binding.ready_buffer.clear()
+                            binding.published_layers.update(flushed)
+                            callbacks.append((binding, flushed, True, None))
+                elif not success and not plan.pd_failure_notified:
+                    plan.pd_failure_notified = True
+                    cb_err = error or RuntimeError(
+                        f"UCM layerwise PUT failed batch={index} layer={layer_id}"
+                    )
+                    for binding in plan.pd_bindings:
+                        callbacks.append((binding, [], False, cb_err))
             result = self._save_result(plan)
+            on_layers_ready = plan.on_layers_ready
+        for binding, layers, ok, err in callbacks:
+            try:
+                on_layers_ready(binding, layers, ok, err)
+            except Exception:
+                logger.exception(
+                    "UCM PD layerwise callback failed room=%s chunk=%s layers=%s",
+                    binding.room,
+                    binding.chunk_id,
+                    layers,
+                )
         if result is not None:
             self._publish_save_result(index, plan, result)
 
@@ -2097,7 +2208,7 @@ class UcmLayerWiseLinker(UcmDirectLinker):
 
     def _try_submit_layer(self, work: _LayerPut) -> bool:
         if not self._save_owner:
-            self._finish_save_layer(work.save_index, True)
+            self._finish_save_layer(work.save_index, True, layer_id=work.layer_id)
             return True
         plan = self.save_plans[work.save_index]
         event = work.ready_event
@@ -2120,7 +2231,7 @@ class UcmLayerWiseLinker(UcmDirectLinker):
                 )
                 plan.prepared = {}
         if work.layer_id not in plan.prepared:
-            self._finish_save_layer(work.save_index, False)
+            self._finish_save_layer(work.save_index, False, layer_id=work.layer_id)
             return True
         try:
             handle = 0
@@ -2148,7 +2259,7 @@ class UcmLayerWiseLinker(UcmDirectLinker):
                 work.save_index,
                 work.layer_id,
             )
-            self._finish_save_layer(work.save_index, False)
+            self._finish_save_layer(work.save_index, False, layer_id=work.layer_id)
             return True
         if error is not None:
             logger.error(
@@ -2173,7 +2284,7 @@ class UcmLayerWiseLinker(UcmDirectLinker):
                 )
                 self._logged_layer_put_count += 1
         else:
-            self._finish_save_layer(work.save_index, False)
+            self._finish_save_layer(work.save_index, False, layer_id=work.layer_id)
         return True
 
     def _put_wait_worker(self) -> None:
@@ -2215,7 +2326,9 @@ class UcmLayerWiseLinker(UcmDirectLinker):
                 success = False
             if timing is not None:
                 timing.store_wait_s += time.perf_counter() - wait_at
-            self._finish_save_layer(work.save_index, success, error=wait_error)
+            self._finish_save_layer(
+                work.save_index, success, error=wait_error, layer_id=work.layer_id
+            )
             self.put_wait_queue.task_done()
             del item, work, tasks
         self.put_wait_queue.task_done()

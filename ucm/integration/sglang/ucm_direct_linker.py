@@ -2075,9 +2075,9 @@ class UcmLayerWiseLinker(UcmDirectLinker):
         self._offload_queue.put(_LayerPut(index, layer_id, event, enqueued_at))
 
     def finish_forward(self, save_index: int, success: bool) -> None:
-        callbacks: list[tuple[_PdChunkBinding, list[int], bool, BaseException | None]] = (
-            []
-        )
+        callbacks: list[
+            tuple[_PdChunkBinding, list[int], bool, BaseException | None]
+        ] = []
         with self._save_lock:
             plan = self.save_plans[save_index]
             plan.forward_success = success
@@ -2125,9 +2125,9 @@ class UcmLayerWiseLinker(UcmDirectLinker):
         *,
         layer_id: int | None = None,
     ) -> None:
-        callbacks: list[tuple[_PdChunkBinding, list[int], bool, BaseException | None]] = (
-            []
-        )
+        callbacks: list[
+            tuple[_PdChunkBinding, list[int], bool, BaseException | None]
+        ] = []
         with self._save_lock:
             plan = self.save_plans[index]
             plan.failed |= not success

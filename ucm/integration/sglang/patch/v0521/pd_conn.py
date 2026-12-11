@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import json
 import logging
+import threading
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -27,6 +28,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.utils.network import NetworkAddress
 
+from ucm.integration.sglang.ucm_direct_linker import _PdChunkBinding
 from ucm.integration.sglang.ucm_direct_store_adapter import UnquiescedTransferError
 
 logger = logging.getLogger(__name__)
@@ -62,12 +64,17 @@ class _PrefillRoom:
     required_subscribers: int = 0
     published: int = 0
     aborted: bool = False
+    layerwise_mode: str = "none"
+    layer_granularity: int = 1
+    planned_pages: int = 0
+    layer_failures: list[tuple[int, str]] = field(default_factory=list)
 
     def cancel_handoff(self):
         self.aborted = True
         for chunk in self.chunks:
-            # The linker still owns the PC writes, which can serve other rooms.
-            chunk.full = None
+            if not chunk.layerwise:
+                # The linker still owns the PC writes, which can serve other rooms.
+                chunk.full = None
             if chunk.tail is not None:
                 chunk.tail.cancel()
 
@@ -80,6 +87,32 @@ class _OffloadChunk:
     tail: Future | None
     last: bool
     aux_index: int | None
+    chunk_id: int | None = None
+    layerwise: bool = False
+    save_index: int = -1
+    send_bound: bool = True
+
+
+@dataclass
+class _DecodeChunkSession:
+    chunk_id: int
+    session_id: str
+    start: int
+    end: int
+    keys: tuple[str, ...]
+    expected_layers: frozenset[int]
+    layer_futures: dict[int, Future] = field(default_factory=dict)
+    closed: bool = False
+
+    def unique_futures(self) -> list[Future]:
+        seen: set[int] = set()
+        result: list[Future] = []
+        for future in self.layer_futures.values():
+            fid = id(future)
+            if fid not in seen:
+                seen.add(fid)
+                result.append(future)
+        return result
 
 
 @dataclass
@@ -95,6 +128,8 @@ class _DecodeRoom:
     total_chunks: int | None = None
     aux_written: bool = False
     aborted: bool = False
+    layerwise_mode: str = "none"
+    chunk_sessions: dict[int, _DecodeChunkSession] = field(default_factory=dict)
 
 
 class UcmKVManager(CommonKVManager):
@@ -140,11 +175,176 @@ class UcmKVManager(CommonKVManager):
         ):
             raise ValueError("UCM PD requires deferred Decode KV release")
         self._kv_replica_factor = 1
+        self.pd_layerwise_mode = getattr(self.linker, "pd_layerwise_mode", "none")
+        self.pd_layerwise_granularity = int(
+            getattr(self.linker, "pd_layerwise_granularity", 1)
+        )
+        if disaggregation_mode == DisaggregationMode.PREFILL:
+            self.supports_pd_layerwise = self.pd_layerwise_mode == "pipeline" and bool(
+                getattr(self.linker, "layerwise_save_enabled", False)
+            )
+        else:
+            self.supports_pd_layerwise = self.pd_layerwise_mode == "pipeline" and (
+                callable(getattr(self.linker, "open_layerwise_load", None))
+            )
+        self._room_lock = threading.Lock()
         self.prefill_rooms: dict[int, _PrefillRoom] = {}
         self.decode_rooms: dict[int, _DecodeRoom] = {}
         self.room_pointer_index = args.aux_data_ptrs.index(args.bootstrap_room_pointer)
         self._closed = False
         self._prune_after = time.monotonic()
+
+    def is_layerwise_prefill_writer(self) -> bool:
+        return (
+            getattr(self, "supports_pd_layerwise", False)
+            and (not self.is_mla_backend or self.attn_tp_rank == 0)
+            and getattr(self.linker, "_owned_layers", None) != ()
+        )
+
+    def enqueue_hit_prefix_chunk(
+        self, room: int, *, start: int, keys: list[str]
+    ) -> None:
+        state = self.prefill_rooms.get(room)
+        if state is None or state.aborted or not keys:
+            return
+        chunk_id = len(state.chunks)
+        full = self.linker.wait_pc_keys(keys)
+        state.chunks.append(
+            _OffloadChunk(
+                start,
+                list(keys),
+                full,
+                None,
+                False,
+                None,
+                chunk_id=chunk_id,
+                layerwise=False,
+                send_bound=True,
+            )
+        )
+        state.planned_pages += len(keys)
+        self.update_status(room, KVPoll.Transferring)
+        # Immediately publish KV_CHUNK_READY if lookup already confirmed ASU hit.
+        self.poll_prefill(room, state)
+
+    def prebind_prefill_chunk(
+        self,
+        room: int,
+        *,
+        start: int,
+        keys: list[str],
+        has_tail: bool,
+        is_last: bool,
+    ) -> _PdChunkBinding:
+        state = self.prefill_rooms[room]
+        chunk_id = len(state.chunks)
+        chunk = _OffloadChunk(
+            start,
+            list(keys),
+            None,
+            None,
+            is_last,
+            None,
+            chunk_id=chunk_id,
+            layerwise=True,
+            send_bound=False,
+        )
+        state.chunks.append(chunk)
+        state.planned_pages += len(keys)
+        return _PdChunkBinding(
+            room=room,
+            chunk_id=chunk_id,
+            start_page=start,
+            keys=list(keys),
+            has_tail=has_tail,
+            is_last=is_last,
+            layer_group_size=state.layer_granularity,
+        )
+
+    def attach_save_index(
+        self, bindings: list[_PdChunkBinding], save_index: int
+    ) -> None:
+        for binding in bindings:
+            state = self.prefill_rooms.get(binding.room)
+            if state is None or binding.chunk_id >= len(state.chunks):
+                continue
+            chunk = state.chunks[binding.chunk_id]
+            chunk.save_index = save_index
+            chunk.full = binding.completion
+            self.update_status(binding.room, KVPoll.Transferring)
+
+    def rollback_prebound_chunks(self, bindings: list[_PdChunkBinding]) -> None:
+        for binding in reversed(bindings):
+            state = self.prefill_rooms.get(binding.room)
+            if state is None or binding.chunk_id >= len(state.chunks):
+                continue
+            chunk = state.chunks[binding.chunk_id]
+            if chunk.layerwise and not chunk.send_bound:
+                state.chunks.pop(binding.chunk_id)
+                state.planned_pages = max(0, state.planned_pages - len(binding.keys))
+
+    def publish_layer_ready(
+        self,
+        binding: _PdChunkBinding,
+        layer_ids: list[int],
+        ok: bool,
+        error: BaseException | None,
+    ) -> None:
+        lock = getattr(self, "_room_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            state = self.prefill_rooms.get(binding.room)
+            if state is None or state.aborted:
+                return
+            peers = set(state.subscribers)
+            if not ok:
+                reason = (
+                    f"UCM PD Prefill layerwise PUT failed "
+                    f"room={binding.room} chunk={binding.chunk_id}: {error}"
+                )
+                state.layer_failures.append((binding.chunk_id, reason))
+                state.aborted = True
+            else:
+                reason = ""
+        finally:
+            if lock is not None:
+                lock.release()
+
+        if not ok:
+            self.record_failure(binding.room, reason)
+            for peer in peers:
+                try:
+                    self._send(peer, b"ABORT", binding.room, {"reason": reason})
+                except zmq.ZMQError:
+                    logger.warning(
+                        "Could not notify Decode of UCM PD layerwise abort: %s", peer
+                    )
+            return
+
+        payload = {
+            "chunk": binding.chunk_id,
+            "start": binding.start_page,
+            "keys": binding.keys,
+            "layers": list(layer_ids),
+            "cp_rank": int(getattr(self, "attn_cp_rank", 0)),
+        }
+        for peer in peers:
+            try:
+                self._send(peer, b"KV_LAYER_READY", binding.room, payload)
+            except zmq.ZMQError as send_error:
+                reason = (
+                    f"UCM PD Prefill KV_LAYER_READY send failed "
+                    f"room={binding.room} chunk={binding.chunk_id}: {send_error}"
+                )
+                logger.warning("%s", reason)
+                if lock is not None:
+                    with lock:
+                        st = self.prefill_rooms.get(binding.room)
+                        if st is not None:
+                            st.layer_failures.append((binding.chunk_id, reason))
+                self.record_failure(binding.room, reason)
+                return
 
     def _send(self, peer, kind, room, payload, aux=()):
         addr = NetworkAddress(*peer)
@@ -221,6 +421,22 @@ class UcmKVManager(CommonKVManager):
         if message["subscribe"]:
             state.subscribers.add(peer)
             state.required_subscribers = message["subscribers"]
+        requested_mode = message.get("layerwise_mode", "none")
+        requested_gran = max(1, int(message.get("layer_granularity", 1) or 1))
+        if (
+            getattr(self, "supports_pd_layerwise", False)
+            and requested_mode == "pipeline"
+            and (
+                len(state.controls | state.subscribers) == 1
+                or state.layerwise_mode == "pipeline"
+            )
+        ):
+            state.layerwise_mode = "pipeline"
+            state.layer_granularity = max(
+                getattr(self, "pd_layerwise_granularity", 1), requested_gran
+            )
+        else:
+            state.layerwise_mode = "none"
 
     def _handle_decode(self, kind, room, message, aux):
         state = self.decode_rooms.get(room)
@@ -229,7 +445,17 @@ class UcmKVManager(CommonKVManager):
         if kind == b"ABORT":
             self.abort_decode(room, message.get("reason") or "Prefill aborted UCM PD")
             return
-        if state.aborted or kind not in (b"KV_CHUNK_READY", b"KV_DONE"):
+        if state.aborted or kind not in (
+            b"KV_CHUNK_READY",
+            b"KV_LAYER_READY",
+            b"KV_DONE",
+        ):
+            return
+        if kind == b"KV_LAYER_READY":
+            self._handle_decode_layer_ready(room, state, message)
+            return
+        if kind == b"KV_DONE" and message.get("layerwise"):
+            self._handle_decode_layerwise_done(room, state, message, aux)
             return
         chunk, start, keys = message["chunk"], message["start"], message["keys"]
         cp_rank = int(message.get("cp_rank", 0))
@@ -287,6 +513,118 @@ class UcmKVManager(CommonKVManager):
             future = Future()
             future.set_result(True)
         state.chunks[chunk] = future
+
+    def _handle_decode_layer_ready(self, room, state: _DecodeRoom, message):
+        chunk = int(message["chunk"])
+        start = int(message["start"])
+        keys = tuple(message["keys"])
+        layers = [int(layer) for layer in message.get("layers", ())]
+        if not layers:
+            return
+        end = start + len(keys)
+        if chunk < 0 or start < 0 or end > len(state.slots):
+            raise ValueError(
+                "UCM PD layerwise chunk is outside its allocated page range"
+            )
+        if chunk in state.chunks:
+            raise ValueError(
+                "UCM PD chunk received both whole-chunk and layerwise messages"
+            )
+
+        session = state.chunk_sessions.get(chunk)
+        if session is None:
+            if any(
+                start < right and left < end for left, right in state.ranges.values()
+            ):
+                raise ValueError("Overlapping UCM PD layerwise chunks")
+            session_id = f"pd_{room}_{chunk}"
+            if keys:
+                transfer = PoolTransfer(
+                    PoolName.KV,
+                    device_indices=state.slots[start:end].reshape(-1),
+                    keys=list(keys),
+                )
+                try:
+                    opened = self.linker.open_layerwise_load(
+                        session_id, [transfer], ready_events=state.events
+                    )
+                    if not opened:
+                        raise RuntimeError("layerwise load session was not opened")
+                except Exception as error:
+                    reason = (
+                        f"UCM PD Decode layerwise session open failed "
+                        f"room={room} chunk={chunk}: {error}"
+                    )
+                    logger.exception("%s", reason)
+                    self.abort_decode(room, reason)
+                    return
+            expected_layers = frozenset(range(self.linker.num_layers))
+            session = _DecodeChunkSession(
+                chunk_id=chunk,
+                session_id=session_id,
+                start=start,
+                end=end,
+                keys=keys,
+                expected_layers=expected_layers,
+            )
+            state.chunk_sessions[chunk] = session
+            state.ranges[chunk] = (start, end)
+        elif session.start != start or session.keys != keys:
+            raise ValueError(
+                "Prefill ranks reported inconsistent UCM PD layerwise chunk metadata"
+            )
+
+        new_layers = [layer for layer in layers if layer not in session.layer_futures]
+        if not new_layers:
+            return
+        if not keys:
+            done = Future()
+            done.set_result(True)
+            for layer in new_layers:
+                session.layer_futures[layer] = done
+            return
+        try:
+            future = self.linker.submit_layerwise_load(session.session_id, new_layers)
+            if future is None:
+                raise RuntimeError("layerwise load was not queued")
+        except Exception as error:
+            reason = (
+                f"UCM PD Decode layerwise read submission failed "
+                f"room={room} chunk={chunk} layers={new_layers}: {error}"
+            )
+            logger.exception("%s", reason)
+            self.abort_decode(room, reason)
+            return
+        for layer in new_layers:
+            session.layer_futures[layer] = future
+
+    def _handle_decode_layerwise_done(self, room, state: _DecodeRoom, message, aux):
+        chunk = int(message["chunk"])
+        start = int(message["start"])
+        keys = tuple(message["keys"])
+        cp_rank = int(message.get("cp_rank", 0))
+        total = int(message.get("total_chunks", chunk + 1))
+        if state.total_chunks is not None:
+            if state.expected_senders == 1:
+                raise ValueError("Repeated UCM PD final chunk")
+            if state.total_chunks != total:
+                raise ValueError("Inconsistent UCM PD final chunk")
+        if not state.aux_written and (aux or cp_rank == 0):
+            self._write_aux(state.aux_index, aux)
+            state.aux_written = True
+        state.total_chunks = total
+        if chunk in state.chunk_sessions:
+            session = state.chunk_sessions[chunk]
+            if session.start != start or session.keys != keys:
+                raise ValueError("Inconsistent UCM PD layerwise final chunk metadata")
+        elif not keys and chunk not in state.chunks:
+            end = start
+            if chunk < 0 or start < 0 or end > len(state.slots):
+                raise ValueError("UCM PD empty final chunk out of range")
+            state.ranges[chunk] = (start, end)
+            done = Future()
+            done.set_result(True)
+            state.chunks[chunk] = done
 
     def _aux_rows(self, index):
         for ptr, size, row_size in zip(
@@ -353,25 +691,75 @@ class UcmKVManager(CommonKVManager):
                 logger.warning("Could not notify Decode of UCM PD abort: %s", peer)
 
     def poll_prefill(self, room, state):
+        if state.layer_failures and not state.aborted:
+            _, reason = state.layer_failures[0]
+            self.abort_prefill(room, reason)
         if state.aborted:
             for chunk in state.chunks:
-                if chunk.tail and not chunk.tail.done():
-                    return KVPoll.Transferring
-                if (
-                    chunk.tail
-                    and not chunk.tail.cancelled()
-                    and isinstance(chunk.tail.exception(), UnquiescedTransferError)
+                for guarded in ((chunk.full,) if chunk.layerwise else ()) + (
+                    (chunk.tail,) if chunk.tail is not None else ()
                 ):
-                    # Wait consumed the handles. Fail the scheduler before
-                    # the request can return its source slots to the allocator.
-                    raise UnquiescedTransferError(
-                        f"UCM PD tail source is unsafe to release room={room}"
-                    ) from chunk.tail.exception()
+                    if guarded is None:
+                        continue
+                    if not guarded.done():
+                        return KVPoll.Transferring
+                    if not guarded.cancelled() and isinstance(
+                        guarded.exception(), UnquiescedTransferError
+                    ):
+                        # Wait consumed the handles. Fail the scheduler before
+                        # the request can return its source slots to the allocator.
+                        raise UnquiescedTransferError(
+                            f"UCM PD source is unsafe to release room={room}"
+                        ) from guarded.exception()
             self.update_status(room, KVPoll.Failed)
             return KVPoll.Failed
 
         while state.published < len(state.chunks):
             chunk = state.chunks[state.published]
+            if chunk.layerwise:
+                if chunk.last and not chunk.send_bound:
+                    break
+                if chunk.full is None or not chunk.full.done():
+                    break
+                try:
+                    if not chunk.full.result():
+                        raise RuntimeError("layerwise PUT returned failure")
+                    if chunk.last:
+                        layer_split = getattr(self, "is_dsa_layer_split", False)
+                        cp_rank = int(getattr(self, "attn_cp_rank", 0))
+                        send_aux = not layer_split or cp_rank == 0
+                        aux = (
+                            [
+                                ctypes.string_at(ptr, size)
+                                for ptr, size in self._aux_rows(chunk.aux_index)
+                            ]
+                            if send_aux
+                            else []
+                        )
+                        payload = {
+                            "chunk": state.published,
+                            "start": chunk.start,
+                            "keys": chunk.keys,
+                            "layerwise": True,
+                            "total_chunks": state.published + 1,
+                            "expected_layers": getattr(self.linker, "num_layers", 0),
+                            "cp_rank": cp_rank,
+                        }
+                        for peer in state.subscribers:
+                            self._send(peer, b"KV_DONE", room, payload, aux)
+                except Exception as error:
+                    reason = (
+                        f"UCM PD Prefill layerwise publication failed "
+                        f"room={room} chunk={state.published}: {error}"
+                    )
+                    logger.exception("%s", reason)
+                    self.abort_prefill(room, reason)
+                    return self.poll_prefill(room, state)
+                state.published += 1
+                if chunk.last:
+                    self.update_status(room, KVPoll.Success)
+                continue
+
             pending = False
             try:
                 for phase, future, failure in (
@@ -430,12 +818,26 @@ class UcmKVManager(CommonKVManager):
                 self.update_status(room, KVPoll.Success)
         return self.check_status(room)
 
+    def _close_decode_sessions(
+        self, state: _DecodeRoom, *, cancel_pending: bool
+    ) -> None:
+        close_fn = getattr(getattr(self, "linker", None), "close_layerwise_load", None)
+        for session in state.chunk_sessions.values():
+            if not session.closed:
+                session.closed = True
+                if close_fn is not None:
+                    close_fn(session.session_id, cancel_pending=cancel_pending)
+            elif cancel_pending:
+                for future in session.unique_futures():
+                    future.cancel()
+
     def abort_decode(self, room, reason):
         state = self.decode_rooms.get(room)
         if state is not None and not state.aborted:
             state.aborted = True
             for future in state.chunks.values():
                 future.cancel()
+            self._close_decode_sessions(state, cancel_pending=True)
         self.record_failure(room, reason)
         self.update_status(room, KVPoll.Failed)
 
@@ -455,25 +857,58 @@ class UcmKVManager(CommonKVManager):
                 logger.exception("%s", reason)
                 self.abort_decode(room, reason)
                 return KVPoll.Failed
+        for chunk, session in state.chunk_sessions.items():
+            for future in session.unique_futures():
+                if not future.done():
+                    continue
+                try:
+                    if not future.result():
+                        raise RuntimeError("layerwise load returned failure")
+                except Exception as error:
+                    reason = (
+                        f"UCM PD Decode layerwise read failed "
+                        f"room={room} chunk={chunk}: {error}"
+                    )
+                    logger.exception("%s", reason)
+                    self.abort_decode(room, reason)
+                    return KVPoll.Failed
+
         total = state.total_chunks
+        all_chunk_ids = set(state.chunks) | set(state.chunk_sessions)
+        all_whole_done = all(future.done() for future in state.chunks.values())
+        all_sessions_done = all(
+            set(session.layer_futures) == session.expected_layers
+            and all(future.done() for future in session.unique_futures())
+            for session in state.chunk_sessions.values()
+        )
         if (
             total is not None
-            and len(state.chunks) == total
-            and all(future.done() for future in state.chunks.values())
+            and len(all_chunk_ids) == total
+            and all_whole_done
+            and all_sessions_done
         ):
-            if set(state.chunks) != set(range(total)) or sum(
-                end - start for start, end in state.ranges.values()
-            ) != len(state.slots):
+            if (
+                all_chunk_ids != set(range(total))
+                or sum(end - start for start, end in state.ranges.values())
+                != len(state.slots)
+                or (state.chunk_sessions and not state.aux_written)
+            ):
                 self.abort_decode(room, "Incomplete UCM PD page coverage")
             else:
+                self._close_decode_sessions(state, cancel_pending=False)
                 self.update_status(room, KVPoll.Success)
         return self.check_status(room)
 
     def is_abort_release_safe(self, bootstrap_room, required_acks):
         state = self.decode_rooms.get(bootstrap_room)
-        return state is None or all(
+        if state is None:
+            return True
+        all_futures = list(state.chunks.values())
+        for session in state.chunk_sessions.values():
+            all_futures.extend(session.unique_futures())
+        return all(
             future.done() and (future.cancelled() or future.exception() is None)
-            for future in state.chunks.values()
+            for future in all_futures
         )
 
     def prepare_reset(self):
@@ -489,6 +924,7 @@ class UcmKVManager(CommonKVManager):
             state.aborted = True
             for future in state.chunks.values():
                 future.cancel()
+            self._close_decode_sessions(state, cancel_pending=True)
         for state in self.prefill_rooms.values():
             state.cancel_handoff()
         self._zmq_ctx.destroy(linger=0)
@@ -551,6 +987,32 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
         if len(keys) != len(kv_indices) - int(has_tail):
             mgr.abort_prefill(room, "Missing UCM PD content hashes")
             return
+        if state.layerwise_mode == "pipeline":
+            expected_end = indices.start + len(kv_indices)
+            if state.planned_pages == expected_end and state.chunks:
+                target = state.chunks[-1]
+                expected_keys = list(keys)
+                if has_tail:
+                    expected_keys.append(f"pd_tmp_{room}_tail")
+                covered_keys = [
+                    key
+                    for c in state.chunks
+                    if c.start >= indices.start
+                    for key in c.keys
+                ]
+                if covered_keys == expected_keys:
+                    target.last = last
+                    target.aux_index = self.aux_index
+                    target.send_bound = True
+                    mgr.update_status(room, KVPoll.Transferring)
+                    return
+            elif state.planned_pages > indices.start:
+                # A leading hit-prefix chunk was already enqueued during prepare();
+                # slice off the already-planned leading pages before fallback send.
+                already = state.planned_pages - indices.start
+                kv_indices = kv_indices[already:]
+                indices = slice(state.planned_pages, indices.stop)
+                keys = keys[already:]
         phase = "PC full-page confirmation"
         chunk = len(state.chunks)
         try:
@@ -659,8 +1121,15 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
             ready.record(schedule)
         layer_split = bool(getattr(self, "prefill_layer_split", False))
         expected_senders = len(self.target_cp_ranks) if layer_split else 1
+        layerwise_mode = (
+            "pipeline" if getattr(mgr, "supports_pd_layerwise", False) else "none"
+        )
         mgr.decode_rooms[room] = _DecodeRoom(
-            slots, [ready], aux_index, expected_senders=expected_senders
+            slots,
+            [ready],
+            aux_index,
+            expected_senders=expected_senders,
+            layerwise_mode=layerwise_mode,
         )
         self.init_time = time.time()
         self._ucm_peers = set()
@@ -703,6 +1172,10 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
                         "controls": self.required_dst_info_num,
                         "subscribe": peer in subscribers,
                         "subscribers": mgr.attn_tp_size if mgr.is_mla_backend else 1,
+                        "layerwise_mode": layerwise_mode,
+                        "layer_granularity": getattr(
+                            mgr, "pd_layerwise_granularity", 1
+                        ),
                     },
                 )
         except Exception as error:
@@ -730,6 +1203,7 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
             state.aborted = True
             for future in state.chunks.values():
                 future.cancel()
+            mgr._close_decode_sessions(state, cancel_pending=True)
         for peer in getattr(self, "_ucm_peers", ()):
             try:
                 mgr._send(peer, b"ABORT", room, {"reason": reason})
@@ -737,7 +1211,9 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
                 logger.warning("Could not notify Prefill of UCM PD abort: %s", peer)
 
     def clear(self):
-        self.kv_mgr.decode_rooms.pop(self.bootstrap_room, None)
+        state = self.kv_mgr.decode_rooms.pop(self.bootstrap_room, None)
+        if state is not None:
+            self.kv_mgr._close_decode_sessions(state, cancel_pending=state.aborted)
         super().clear()
 
 

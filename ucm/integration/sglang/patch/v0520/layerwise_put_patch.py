@@ -64,9 +64,7 @@ class _CachePut:
             )
             last = min(end, len(key)) // page_size
             hashes = (
-                get_storage_hash_str(
-                    key[: last * page_size], None, page_size=page_size
-                )
+                get_storage_hash_str(key[: last * page_size], None, page_size=page_size)
                 if last > 0
                 else []
             )

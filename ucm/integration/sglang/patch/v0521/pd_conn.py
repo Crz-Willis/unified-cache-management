@@ -110,9 +110,8 @@ class UcmKVManager(CommonKVManager):
             raise ValueError("UCM PD requires store_pipeline=ASU")
         if args.num_draft_entries:
             raise ValueError("UCM PD cannot hand off separately allocated draft KV")
-        self.linker.track_pd_writes = True
-        self.linker.protect_pc_write_sources = (
-            disaggregation_mode == DisaggregationMode.PREFILL
+        self.linker.configure_pd_role(
+            is_prefill=disaggregation_mode == DisaggregationMode.PREFILL
         )
         args.tree_cache._ucm_pd_manager = self
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)

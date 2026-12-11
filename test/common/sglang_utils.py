@@ -69,10 +69,19 @@ def load_source(relative_path, definitions=None, **dependencies):
     return _load_source(relative_path, definitions=definitions, **defaults)
 
 
+@dataclass
+class _StubPoolTransfer:
+    name: Any
+    keys: Any = ()
+    indices: Any = None
+
+
 adapter_module = load_source("ucm/integration/sglang/ucm_direct_store_adapter.py")
 linker_module = load_source(
     "ucm/integration/sglang/ucm_direct_linker.py",
     Future=Future,
+    PoolName=types.SimpleNamespace(KV="kv", INDEXER="indexer"),
+    PoolTransfer=_StubPoolTransfer,
     **{
         name: getattr(adapter_module, name)
         for name in (

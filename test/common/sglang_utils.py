@@ -7,6 +7,8 @@ import copy
 import hashlib
 import json
 import logging
+import os
+import queue
 import re
 import sys
 import threading
@@ -52,6 +54,8 @@ def load_source(relative_path, definitions=None, **dependencies):
         hashlib=hashlib,
         json=json,
         logging=logging,
+        os=os,
+        Queue=queue.Queue,
         init_logger=logging.getLogger,
         time=time,
         re=re,

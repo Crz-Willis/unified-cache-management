@@ -133,6 +133,26 @@ class _PrefetchLoad:
     future: Future[bool]
 
 
+@dataclass
+class _LayerwiseLoadSession:
+    session_id: str
+    transfers: list[PoolTransfer]
+    ready_events: list[object]
+    prepared: dict[int, list[Any]] | None = None
+    prerequisite_handle: int = 0
+    events_waited: bool = False
+    closed: bool = False
+    aborted: bool = False
+    futures: list[Future[bool]] = field(default_factory=list)
+
+
+@dataclass
+class _LayerLoadWork:
+    session_id: str
+    layer_ids: tuple[int, ...]
+    future: Future[bool]
+
+
 def _complete_transfer_future(
     future: Future[bool], success: bool, error: BaseException | None
 ) -> None:
@@ -152,6 +172,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
     _track_pd_writes = False
     _protect_pc_write_sources = False
     _protect_prefetch_targets = False
+    pd_layerwise_mode = "none"
+    pd_layerwise_granularity = 1
     _attn_cp_rank = 0
 
     def __init__(
@@ -170,6 +192,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self.decode_prefetch = (extra_config or {}).get("decode_prefetch", True)
         if not isinstance(self.decode_prefetch, bool):
             raise TypeError("UCM linker decode_prefetch must be a boolean")
+        self.pd_layerwise_mode, self.pd_layerwise_granularity = (
+            self._parse_pd_layerwise_config(extra_config)
+        )
         self._kv_allocator = params.token_to_kv_pool_allocator
         kvcache = self._kv_allocator.get_kvcache()
         self._kv_cache = kvcache
@@ -208,8 +233,16 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._load_queue: Queue[
             tuple[int, dict[str, list[PoolTransfer]], list[object]]
             | _PrefetchLoad
+            | _LayerLoadWork
             | None
         ] = Queue()
+        self._load_sessions_lock = threading.Lock()
+        self._load_sessions: dict[str, _LayerwiseLoadSession] = {}
+        self._load_wait_queue: (
+            Queue[tuple[_LayerLoadWork, list[Any], bool, BaseException | None] | None]
+            | None
+        ) = None
+        self._load_wait_thread: threading.Thread | None = None
         self._completed_loads: Queue[list[str]] = Queue()
         self._requires_load_finish = hasattr(
             UnifiedCacheLinker, "finish_layer_wise_loading"
@@ -857,6 +890,232 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._load_queue.put(_PrefetchLoad(expanded, ready_events, future))
         return future
 
+    @staticmethod
+    def _parse_pd_layerwise_config(
+        extra_config: dict[str, Any] | None,
+    ) -> tuple[str, int]:
+        cfg = extra_config or {}
+        raw_mode = cfg.get("pd_layerwise_mode")
+        if raw_mode is None:
+            env_mode = os.getenv("UCM_PD_LAYERWISE", "").strip().lower()
+            if env_mode in ("", "0", "false", "none"):
+                raw_mode = "none"
+            elif env_mode in ("1", "true", "pipeline"):
+                raw_mode = "pipeline"
+            else:
+                raw_mode = env_mode
+        if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in (
+            "none",
+            "pipeline",
+        ):
+            raise ValueError(
+                f"Unsupported UCM pd_layerwise_mode: {raw_mode!r} "
+                "(expected 'none' or 'pipeline')"
+            )
+        mode = raw_mode.strip().lower()
+
+        raw_granularity = cfg.get("pd_layerwise_granularity")
+        if raw_granularity is None:
+            env_gran = os.getenv("UCM_PD_LAYERWISE_GRANULARITY", "").strip()
+            raw_granularity = int(env_gran) if env_gran else 1
+        if (
+            isinstance(raw_granularity, bool)
+            or not isinstance(raw_granularity, int)
+            or raw_granularity < 1
+        ):
+            raise ValueError(
+                f"UCM pd_layerwise_granularity must be a positive int, got {raw_granularity!r}"
+            )
+        return mode, raw_granularity
+
+    def _ensure_load_wait_worker(
+        self,
+    ) -> Queue[tuple[_LayerLoadWork, list[Any], bool, BaseException | None] | None]:
+        with self._load_sessions_lock:
+            if self._load_wait_queue is None:
+                self._load_wait_queue = Queue()
+                self._load_wait_thread = threading.Thread(
+                    target=self._load_wait_worker,
+                    daemon=True,
+                    name=f"ucm-load-wait-tp{self._tp_rank}",
+                )
+                self._load_wait_thread.start()
+            return self._load_wait_queue
+
+    def open_layerwise_load(
+        self,
+        session_id: str,
+        transfers: list[PoolTransfer],
+        *,
+        ready_events: list[object] | None = None,
+    ) -> bool:
+        """Open a persistent per-chunk load session to reuse prepare_load across layers."""
+        if self._closed or not self._load_thread.is_alive():
+            return False
+        expanded = self._expand(transfers, allow_partial=True, allow_missing_kv=True)
+        if not expanded:
+            return False
+        self._freeze_gc_once()
+        if ready_events is None:
+            ready_events = self._record_transfer_events()
+        self._ensure_load_wait_worker()
+        with self._load_sessions_lock:
+            existing = self._load_sessions.get(session_id)
+            if existing is not None and not existing.closed:
+                raise ValueError(
+                    f"UCM layerwise load session {session_id!r} is already open"
+                )
+            self._load_sessions[session_id] = _LayerwiseLoadSession(
+                session_id=session_id,
+                transfers=expanded,
+                ready_events=list(ready_events),
+            )
+        return True
+
+    def submit_layerwise_load(
+        self, session_id: str, layer_ids: list[int] | tuple[int, ...]
+    ) -> Future[bool] | None:
+        """Queue layer-granularity reads against an open _LayerwiseLoadSession."""
+        if self._closed or not self._load_thread.is_alive():
+            return None
+        layers = tuple(dict.fromkeys(int(layer) for layer in layer_ids))
+        for layer in layers:
+            if not 0 <= layer < self.num_layers:
+                raise ValueError(
+                    f"UCM layerwise load layer {layer} out of range [0, {self.num_layers})"
+                )
+        with self._load_sessions_lock:
+            session = self._load_sessions.get(session_id)
+            if session is None or session.closed or session.aborted:
+                return None
+            if not layers:
+                done: Future[bool] = Future()
+                done.set_result(True)
+                return done
+            future: Future[bool] = Future()
+            session.futures.append(future)
+        self._load_queue.put(_LayerLoadWork(session_id, layers, future))
+        return future
+
+    def close_layerwise_load(
+        self, session_id: str, *, cancel_pending: bool = False
+    ) -> None:
+        """Close a layerwise load session and optionally cancel unstarted layer tasks."""
+        with self._load_sessions_lock:
+            session = self._load_sessions.pop(session_id, None)
+            if session is None:
+                return
+            session.closed = True
+            if cancel_pending:
+                session.aborted = True
+                for future in session.futures:
+                    future.cancel()
+            session.futures.clear()
+
+    def _handle_layer_load_work(self, work: _LayerLoadWork) -> None:
+        if not work.future.set_running_or_notify_cancel():
+            return
+        with self._load_sessions_lock:
+            session = self._load_sessions.get(work.session_id)
+        if session is None or session.aborted:
+            _complete_transfer_future(work.future, False, None)
+            return
+
+        require_quiescence = getattr(self, "_protect_prefetch_targets", False)
+        submitted_tasks: list[Any] = []
+        active_layer = -1
+        try:
+            if not session.events_waited:
+                session.prerequisite_handle = self._wait_transfer_events(
+                    session.ready_events
+                )
+                session.events_waited = True
+                if not session.prerequisite_handle:
+                    session.ready_events = []
+            if session.prepared is None:
+                page_transfers = self._page_transfers(
+                    session.transfers, for_io=True, lazy_addresses=True
+                )
+                session.prepared = self.adapter.prepare_load(page_transfers)
+            for layer in work.layer_ids:
+                active_layer = layer
+                layer_tasks = self.adapter.submit_prepared_load_layer(
+                    session.prepared,
+                    layer,
+                    prerequisite_handle=session.prerequisite_handle,
+                    require_quiescence=require_quiescence,
+                )
+                submitted_tasks.extend(layer_tasks)
+        except BaseException as error:
+            unquiesced = error if isinstance(error, UnquiescedTransferError) else None
+            logger.exception(
+                "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] "
+                "[CacheLoad] layerwise_load_submit_failed session=%s layer=%d",
+                self._dp_rank,
+                self._attn_dp_rank,
+                self._tp_rank,
+                work.session_id,
+                active_layer,
+            )
+            if submitted_tasks:
+                wait_queue = self._ensure_load_wait_worker()
+                wait_queue.put((work, submitted_tasks, False, unquiesced))
+            else:
+                _complete_transfer_future(work.future, False, unquiesced)
+            return
+
+        if not submitted_tasks:
+            _complete_transfer_future(work.future, True, None)
+            return
+        wait_queue = self._ensure_load_wait_worker()
+        wait_queue.put((work, submitted_tasks, True, None))
+
+    def _load_wait_worker(self) -> None:
+        wait_queue = self._load_wait_queue
+        assert wait_queue is not None
+        while (item := wait_queue.get()) is not None:
+            work, tasks, submit_ok, submit_error = item
+            landed = submit_ok
+            unquiesced = submit_error
+            require_quiescence = getattr(self, "_protect_prefetch_targets", False)
+            wait_tasks = (
+                self.adapter.wait_until_quiescent
+                if require_quiescence
+                else self.adapter.wait
+            )
+            try:
+                wait_tasks(tasks)
+            except UnquiescedTransferError as error:
+                landed = False
+                if unquiesced is None:
+                    unquiesced = error
+                logger.exception(
+                    "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] "
+                    "[CacheLoad] layerwise_load_wait_unquiesced session=%s layers=%s",
+                    self._dp_rank,
+                    self._attn_dp_rank,
+                    self._tp_rank,
+                    work.session_id,
+                    work.layer_ids,
+                )
+            except BaseException:
+                landed = False
+                logger.exception(
+                    "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] "
+                    "[CacheLoad] layerwise_load_wait_failed session=%s layers=%s",
+                    self._dp_rank,
+                    self._attn_dp_rank,
+                    self._tp_rank,
+                    work.session_id,
+                    work.layer_ids,
+                )
+            finally:
+                if not work.future.done():
+                    _complete_transfer_future(work.future, landed, unquiesced)
+                wait_queue.task_done()
+            del item, work, tasks
+        wait_queue.task_done()
+
     def cancel_queued_load(self, rid: str) -> bool:
         return self._pending_loads.pop(rid, None) is not None
 
@@ -932,6 +1191,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
             try:
                 if task is None:
                     return
+                if isinstance(task, _LayerLoadWork):
+                    self._handle_layer_load_work(task)
+                    continue
                 prefetch = isinstance(task, _PrefetchLoad)
                 if prefetch:
                     if not task.future.set_running_or_notify_cancel():
@@ -1547,7 +1809,19 @@ class UcmDirectLinker(UnifiedCacheLinker):
     def reset(self) -> None:
         self._lookup_progress.clear()
         self._pending_loads.clear()
+        sessions_lock = getattr(self, "_load_sessions_lock", None)
+        if sessions_lock is not None:
+            with sessions_lock:
+                for session in self._load_sessions.values():
+                    session.closed = True
+                    session.aborted = True
+                    for future in session.futures:
+                        future.cancel()
+                self._load_sessions.clear()
         self._load_queue.join()
+        load_wait_queue = getattr(self, "_load_wait_queue", None)
+        if load_wait_queue is not None:
+            load_wait_queue.join()
         self._load_results.clear()
         self._offload_queue.join()
         self._drain(self._completed_loads)
@@ -1566,6 +1840,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._load_queue.put(None)
         self._offload_queue.put(None)
         self._load_thread.join()
+        load_wait_queue = getattr(self, "_load_wait_queue", None)
+        load_wait_thread = getattr(self, "_load_wait_thread", None)
+        if load_wait_queue is not None:
+            load_wait_queue.put(None)
+            if load_wait_thread is not None:
+                load_wait_thread.join()
         self._offload_thread.join()
 
 

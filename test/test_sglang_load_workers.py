@@ -1,6 +1,7 @@
 """Layer submission, completion ordering and failure draining."""
 
 import queue
+import threading
 import types
 import unittest
 from concurrent.futures import Future
@@ -402,3 +403,160 @@ class LoadWorkerTest(unittest.TestCase):
         ):
             self.assertEqual(obj._record_transfer_events(), [event])
         self.assertEqual(recorded, [True])
+
+
+class LayerwiseLoadSessionTest(unittest.TestCase):
+    def _make_linker(self):
+        obj = object.__new__(linker_module.UcmDirectLinker)
+        obj.num_layers = 4
+        obj._tp_rank = 0
+        obj._dp_rank = obj._attn_dp_rank = 0
+        obj._closed = False
+        obj._gc_frozen = True
+        obj._pending_loads = {}
+        obj._load_results = {}
+        obj._lookup_progress = {}
+        obj._load_queue = queue.Queue()
+        obj._offload_queue = queue.Queue()
+        obj._completed_loads = queue.Queue()
+        obj._offload_results = queue.Queue()
+        obj._pc_lock = threading.Lock()
+        obj._inflight_pc_keys = {}
+        obj._load_sessions_lock = threading.Lock()
+        obj._load_sessions = {}
+        obj._load_wait_queue = None
+        obj._load_wait_thread = None
+        obj.layer_done_counter = types.SimpleNamespace(reset=lambda: None)
+        obj._expand = lambda transfers, **kwargs: list(transfers)
+        obj._page_transfers = lambda transfers, **kwargs: list(transfers)
+        obj.configure_pd_role(is_prefill=False)
+        return obj
+
+    def test_parse_pd_layerwise_config_defaults_and_validation(self):
+        parse = linker_module.UcmDirectLinker._parse_pd_layerwise_config
+        with patch.dict(linker_module.os.environ, {}, clear=False):
+            linker_module.os.environ.pop("UCM_PD_LAYERWISE", None)
+            linker_module.os.environ.pop("UCM_PD_LAYERWISE_GRANULARITY", None)
+            self.assertEqual(parse(None), ("none", 1))
+            self.assertEqual(
+                parse({"pd_layerwise_mode": "pipeline", "pd_layerwise_granularity": 4}),
+                ("pipeline", 4),
+            )
+            with self.assertRaises(ValueError):
+                parse({"pd_layerwise_mode": "unknown"})
+            with self.assertRaises(ValueError):
+                parse({"pd_layerwise_granularity": 0})
+        with patch.dict(
+            linker_module.os.environ,
+            {"UCM_PD_LAYERWISE": "1", "UCM_PD_LAYERWISE_GRANULARITY": "2"},
+        ):
+            self.assertEqual(parse(None), ("pipeline", 2))
+
+    def test_session_reuses_prepare_and_overlaps_submit_with_wait(self):
+        obj = self._make_linker()
+        prepare_calls = []
+        sync_calls = []
+        submitted = []
+        layer0_waiting = threading.Event()
+        release_layer0 = threading.Event()
+        layer1_submitted = threading.Event()
+
+        def prepare_load(transfers):
+            prepare_calls.append(len(transfers))
+            return {"prepared": True}
+
+        def submit(prepared, layer, prerequisite_handle=0, *, require_quiescence=False):
+            self.assertEqual(prepared, {"prepared": True})
+            self.assertTrue(require_quiescence)
+            submitted.append(layer)
+            if layer == 1:
+                layer1_submitted.set()
+            return [layer]
+
+        def wait_until_quiescent(tasks):
+            for layer in tasks:
+                if layer == 0:
+                    layer0_waiting.set()
+                    self.assertTrue(release_layer0.wait(2))
+
+        obj.adapter = types.SimpleNamespace(
+            supports_transfer_prerequisite=False,
+            prepare_load=prepare_load,
+            submit_prepared_load_layer=submit,
+            wait_until_quiescent=wait_until_quiescent,
+            wait=wait_until_quiescent,
+            close=lambda: None,
+        )
+        obj._load_thread = threading.Thread(target=obj._load_worker, daemon=True)
+        obj._offload_thread = threading.Thread(target=obj._offload_worker, daemon=True)
+        obj._load_thread.start()
+        obj._offload_thread.start()
+        self.addCleanup(obj.close)
+
+        # Wait thread is created lazily only when a session opens.
+        self.assertIsNone(obj._load_wait_thread)
+        ready_event = types.SimpleNamespace(synchronize=lambda: sync_calls.append(1))
+        self.assertTrue(
+            obj.open_layerwise_load("s1", [object()], ready_events=[ready_event])
+        )
+        self.assertIsNotNone(obj._load_wait_thread)
+        self.assertTrue(obj._load_wait_thread.is_alive())
+
+        f0 = obj.submit_layerwise_load("s1", [0])
+        self.assertTrue(layer0_waiting.wait(2))
+
+        # Layer 1 submits while layer 0 is still blocked inside wait_until_quiescent.
+        f12 = obj.submit_layerwise_load("s1", [1, 2])
+        self.assertTrue(layer1_submitted.wait(2))
+        release_layer0.set()
+
+        self.assertTrue(f0.result(timeout=2))
+        self.assertTrue(f12.result(timeout=2))
+        self.assertEqual(prepare_calls, [1])
+        self.assertEqual(sync_calls, [1])
+        self.assertEqual(submitted, [0, 1, 2])
+        obj.close_layerwise_load("s1")
+        self.assertIsNone(obj.submit_layerwise_load("s1", [3]))
+
+    def test_session_propagates_unquiesced_and_cancels_on_abort(self):
+        obj = self._make_linker()
+        block_layer0 = threading.Event()
+        layer0_started = threading.Event()
+        submitted = []
+
+        def submit(prepared, layer, prerequisite_handle=0, *, require_quiescence=False):
+            submitted.append(layer)
+            if layer == 0:
+                layer0_started.set()
+                block_layer0.wait(2)
+            return [layer]
+
+        def wait_until_quiescent(tasks):
+            if 0 in tasks:
+                raise linker_module.UnquiescedTransferError("stuck read")
+
+        obj.adapter = types.SimpleNamespace(
+            supports_transfer_prerequisite=False,
+            prepare_load=lambda transfers: {"ok": True},
+            submit_prepared_load_layer=submit,
+            wait_until_quiescent=wait_until_quiescent,
+            wait=wait_until_quiescent,
+            close=lambda: None,
+        )
+        obj._load_thread = threading.Thread(target=obj._load_worker, daemon=True)
+        obj._offload_thread = threading.Thread(target=obj._offload_worker, daemon=True)
+        obj._load_thread.start()
+        obj._offload_thread.start()
+        self.addCleanup(obj.close)
+
+        ready = types.SimpleNamespace(synchronize=lambda: None)
+        self.assertTrue(obj.open_layerwise_load("s2", [object()], ready_events=[ready]))
+        f0 = obj.submit_layerwise_load("s2", [0])
+        self.assertTrue(layer0_started.wait(2))
+        f1 = obj.submit_layerwise_load("s2", [1])
+        obj.close_layerwise_load("s2", cancel_pending=True)
+        self.assertTrue(f1.cancelled())
+        block_layer0.set()
+        with self.assertRaises(linker_module.UnquiescedTransferError):
+            f0.result(timeout=2)
+        self.assertEqual(submitted, [0])

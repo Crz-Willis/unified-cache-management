@@ -95,8 +95,6 @@ class _PendingOffload:
     transfers: list[UcmLayerTransfer]
     ready_events: list[object]
     result: bool | None = None
-    future: Future[bool] | None = None
-    observer_token: object = None
     receipts: set[Future[bool]] | None = None
 
 
@@ -104,8 +102,6 @@ class _PendingOffload:
 class _OffloadWork:
     transfers: list[PoolTransfer]
     events: list[object]
-    future: Future[bool] | None = None
-    observer_token: object = None
 
 
 @dataclass(frozen=True)
@@ -199,7 +195,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
         )
         self._load_results: dict[int, Future[bool]] = {}
         self._offload_queue: Queue[_OffloadWork | _LayerPut | _NodeAck | None] = Queue()
-        self._offload_observer: Any = None
         self._offload_results: Queue[bool] = Queue()
         self._lookup_progress: OrderedDict[str, _LookupProgress] = OrderedDict()
 
@@ -1146,33 +1141,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
             self._offload_queue.put(_OffloadWork([], []))
             return True
         ready_events = self._record_transfer_events()
-        observer = getattr(self, "_offload_observer", None)
-        token = observer.on_enqueue(selected) if observer is not None else None
-        self._offload_queue.put(
-            _OffloadWork(selected, ready_events, observer_token=token)
-        )
+        self._offload_queue.put(_OffloadWork(selected, ready_events))
         return True
-
-    def set_offload_observer(self, observer: Any) -> None:
-        """Attach an observer notified on offload enqueue, completion, and worker exit."""
-        self._offload_observer = observer
-
-    def offload_async(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
-        if self._closed or not self._offload_thread.is_alive():
-            return None
-        if getattr(self, "_owned_layers", None) == ():
-            future: Future[bool] = Future()
-            future.set_result(True)
-            return future
-        expanded = self._expand(transfers, allow_partial=True)
-        if not expanded:
-            return None
-        self._freeze_gc_once()
-        future = Future()
-        self._offload_queue.put(
-            _OffloadWork(expanded, self._record_transfer_events(), future)
-        )
-        return future
 
     def _offload_worker(self) -> None:
         # Submit nodes without waiting for earlier Store tasks. Reap completed
@@ -1221,149 +1191,111 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 # Keep address arrays and events alive until the tasks are reaped.
                 pending.ready_events = ready_events
 
-        def notify_done(token: object, success: bool) -> None:
-            observer = getattr(self, "_offload_observer", None)
-            if token is None or observer is None:
-                return
+        while True:
             try:
-                observer.on_done(token, success)
-            except Exception:
-                logger.exception("UCM offload observer on_done failed")
-
-        try:
-            while True:
-                try:
-                    task = (
-                        self._offload_queue.get(
-                            timeout=max(0.0, next_poll_at - time.perf_counter())
-                        )
-                        if in_flight or layer_puts
-                        else self._offload_queue.get()
+                task = (
+                    self._offload_queue.get(
+                        timeout=max(0.0, next_poll_at - time.perf_counter())
                     )
-                except Empty:
-                    task = no_task
-                if task is None:
-                    # close() enqueues the sentinel after reset() drains work.
-                    self._offload_queue.task_done()
-                    return
-
-                if isinstance(task, _LayerPut):
-                    if self._try_submit_layer(task):
-                        self._offload_queue.task_done()
-                    else:
-                        layer_puts.append(task)
-                        next_poll_at = min(
-                            next_poll_at,
-                            time.perf_counter() + _LAYERWISE_POLL_INTERVAL_S,
-                        )
-                elif task is not no_task:
-                    if (
-                        isinstance(task, _OffloadWork)
-                        and task.future is not None
-                        and not task.future.set_running_or_notify_cancel()
-                    ):
-                        self._offload_queue.task_done()
-                        continue
-                    sequence += 1
-                    pending = _PendingOffload(sequence, [], [], [])
-                    in_flight.append(pending)
-                    if isinstance(task, _NodeAck):
-                        pending.receipts = task.receipts
-                    else:
-                        pending.future = task.future
-                        pending.observer_token = task.observer_token
-                        submit(pending, task)
-
-                now = time.perf_counter()
-                if (in_flight or layer_puts) and now >= next_poll_at:
-                    for _ in range(len(layer_puts)):
-                        layer_put = layer_puts.popleft()
-                        if self._try_submit_layer(layer_put):
-                            self._offload_queue.task_done()
-                        else:
-                            layer_puts.append(layer_put)
-                    for pending in in_flight:
-                        if pending.result is not None:
-                            continue
-                        if (receipts := pending.receipts) is not None:
-                            if all(f.done() for f in receipts):
-                                pending.result = all(
-                                    not f.cancelled()
-                                    and f.exception() is None
-                                    and f.result()
-                                    for f in receipts
-                                )
-                            continue
-                        try:
-                            if not logged_completion and pending.tasks:
-                                logger.info(
-                                    "[CacheIO] op=ordinary_put completion=check_then_wait "
-                                    "cp_rank=%d tp_rank=%d node_sequence=%d",
-                                    self._attn_cp_rank,
-                                    self._tp_rank,
-                                    pending.sequence,
-                                )
-                                logged_completion = True
-                            completed = all(
-                                self.adapter.check(t) for t in pending.tasks
-                            )
-                        except BaseException:
-                            logger.exception(
-                                "UCM offload check failed tp_rank=%d node=%d",
-                                self._tp_rank,
-                                pending.sequence,
-                            )
-                            # An error may leave native tasks active. Wait reaps
-                            # every handle before tree locks are released.
-                            pending.result = False
-                            completed = True
-                        if not completed:
-                            continue
-                        if pending.result is None:
-                            pending.result = True
-                        try:
-                            # Check does not consume a task handle. Wait obtains its
-                            # final status and releases it after Check reports done.
-                            self.adapter.wait(pending.tasks)
-                        except BaseException:
-                            logger.exception(
-                                "UCM offload failed tp_rank=%d node=%d",
-                                self._tp_rank,
-                                pending.sequence,
-                            )
-                            pending.result = False
-                        pending.tasks = []
-                        pending.transfers = []
-                        pending.ready_events = []
-                    next_poll_at = time.perf_counter() + (
-                        _LAYERWISE_POLL_INTERVAL_S
-                        if layer_puts
-                        else _OFFLOAD_POLL_INTERVAL_S
-                    )
-
-                while in_flight and in_flight[0].result is not None:
-                    pending = in_flight.popleft()
-                    notify_done(pending.observer_token, pending.result)
-                    if pending.future is None:
-                        self._offload_results.put(pending.result)
-                    elif not pending.future.done():
-                        pending.future.set_result(pending.result)
-                    self._offload_queue.task_done()
-                if not in_flight and not layer_puts:
-                    next_poll_at = 0.0
-        finally:
-            while in_flight:
-                pending = in_flight.popleft()
-                notify_done(pending.observer_token, False)
-                if pending.future is not None and not pending.future.done():
-                    pending.future.set_result(False)
+                    if in_flight or layer_puts
+                    else self._offload_queue.get()
+                )
+            except Empty:
+                task = no_task
+            if task is None:
+                # close() enqueues the sentinel after reset() drains work.
                 self._offload_queue.task_done()
-            observer = getattr(self, "_offload_observer", None)
-            if observer is not None:
-                try:
-                    observer.on_worker_exit()
-                except Exception:
-                    logger.exception("UCM offload observer on_worker_exit failed")
+                return
+
+            if isinstance(task, _LayerPut):
+                if self._try_submit_layer(task):
+                    self._offload_queue.task_done()
+                else:
+                    layer_puts.append(task)
+                    next_poll_at = min(
+                        next_poll_at,
+                        time.perf_counter() + _LAYERWISE_POLL_INTERVAL_S,
+                    )
+            elif task is not no_task:
+                sequence += 1
+                pending = _PendingOffload(sequence, [], [], [])
+                in_flight.append(pending)
+                if isinstance(task, _NodeAck):
+                    pending.receipts = task.receipts
+                else:
+                    submit(pending, task)
+
+            now = time.perf_counter()
+            if (in_flight or layer_puts) and now >= next_poll_at:
+                for _ in range(len(layer_puts)):
+                    layer_put = layer_puts.popleft()
+                    if self._try_submit_layer(layer_put):
+                        self._offload_queue.task_done()
+                    else:
+                        layer_puts.append(layer_put)
+                for pending in in_flight:
+                    if pending.result is not None:
+                        continue
+                    if (receipts := pending.receipts) is not None:
+                        if all(f.done() for f in receipts):
+                            pending.result = all(
+                                not f.cancelled()
+                                and f.exception() is None
+                                and f.result()
+                                for f in receipts
+                            )
+                        continue
+                    try:
+                        if not logged_completion and pending.tasks:
+                            logger.info(
+                                "[CacheIO] op=ordinary_put completion=check_then_wait "
+                                "cp_rank=%d tp_rank=%d node_sequence=%d",
+                                self._attn_cp_rank,
+                                self._tp_rank,
+                                pending.sequence,
+                            )
+                            logged_completion = True
+                        completed = all(self.adapter.check(t) for t in pending.tasks)
+                    except BaseException:
+                        logger.exception(
+                            "UCM offload check failed tp_rank=%d node=%d",
+                            self._tp_rank,
+                            pending.sequence,
+                        )
+                        # An error may leave native tasks active. Wait reaps
+                        # every handle before tree locks are released.
+                        pending.result = False
+                        completed = True
+                    if not completed:
+                        continue
+                    if pending.result is None:
+                        pending.result = True
+                    try:
+                        # Check does not consume a task handle. Wait obtains its
+                        # final status and releases it after Check reports done.
+                        self.adapter.wait(pending.tasks)
+                    except BaseException:
+                        logger.exception(
+                            "UCM offload failed tp_rank=%d node=%d",
+                            self._tp_rank,
+                            pending.sequence,
+                        )
+                        pending.result = False
+                    pending.tasks = []
+                    pending.transfers = []
+                    pending.ready_events = []
+                next_poll_at = time.perf_counter() + (
+                    _LAYERWISE_POLL_INTERVAL_S
+                    if layer_puts
+                    else _OFFLOAD_POLL_INTERVAL_S
+                )
+
+            while in_flight and in_flight[0].result is not None:
+                pending = in_flight.popleft()
+                self._offload_results.put(pending.result)
+                self._offload_queue.task_done()
+            if not in_flight and not layer_puts:
+                next_poll_at = 0.0
 
     def num_completed_offloads(self) -> int:
         return self._offload_results.qsize()

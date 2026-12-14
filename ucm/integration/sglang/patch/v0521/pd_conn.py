@@ -37,7 +37,10 @@ class UcmKVArgs(KVArgs):
         self.tree_cache = scheduler.tree_cache
         wrapper = getattr(self.tree_cache, "linker", None)
         self.shared_linker = getattr(wrapper, "cache_linker", None)
-        if not callable(getattr(self.shared_linker, "set_offload_observer", None)):
+        if not (
+            callable(getattr(self.shared_linker, "prefetch", None))
+            and callable(getattr(self.shared_linker, "offload", None))
+        ):
             raise TypeError("UCM PD requires the shared UcmDirectLinker on P and D")
         self.bootstrap_room_pointer = metadata_buffers.bootstrap_room.data_ptr()
         if metadata_buffers.bootstrap_room.device.type != "cpu":
@@ -120,8 +123,7 @@ class UcmKVManager(CommonKVManager):
         if disaggregation_mode == DisaggregationMode.PREFILL:
             self.write_tracker: OffloadWriteTracker | None = OffloadWriteTracker(
                 self.linker
-            )
-            self.linker.set_offload_observer(self.write_tracker)
+            ).attach()
         else:
             self.write_tracker = None
         args.tree_cache._ucm_pd_manager = self
@@ -559,7 +561,7 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
                 tail_key = f"pd_tmp_{room}_tail"
                 start = int(kv_indices[-1]) * page
                 slots = torch.arange(start, start + page, device=mgr.kv_args.device)
-                tail = mgr.linker.offload_async(
+                tail = mgr.write_tracker.offload_async(
                     [PoolTransfer(PoolName.KV, device_indices=slots, keys=[tail_key])]
                 )
                 if tail is None:

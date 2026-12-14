@@ -1,8 +1,10 @@
 import ctypes
 import logging
 import unittest
-from concurrent.futures import Future
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import field
+from functools import wraps
 from types import SimpleNamespace
 
 import numpy as np
@@ -15,7 +17,10 @@ pool_name = SimpleNamespace(KV="kv")
 pool_transfer = lambda name, **kwargs: SimpleNamespace(name=name, **kwargs)
 tracker_module = load_source(
     "ucm/integration/sglang/offload_write_tracker.py",
+    deque=deque,
     Future=Future,
+    ThreadPoolExecutor=ThreadPoolExecutor,
+    wraps=wraps,
     PoolName=pool_name,
     PoolTransfer=pool_transfer,
 )
@@ -127,7 +132,6 @@ class UcmPDTest(unittest.TestCase):
         self.assertEqual(mgr.check_status(room), poll.Failed)
 
     def test_short_asu_wait_timeout_logs_warning(self):
-        observers = []
         linker = SimpleNamespace(
             adapter=SimpleNamespace(
                 _store_config={
@@ -135,7 +139,10 @@ class UcmPDTest(unittest.TestCase):
                     "asu_wait_timeout_ms": 100,
                 }
             ),
-            set_offload_observer=observers.append,
+            offload=lambda transfers: True,
+            pop_completed_offload=lambda: True,
+            reset=lambda: None,
+            close=lambda: None,
         )
         tree_cache = SimpleNamespace()
         args = SimpleNamespace(
@@ -159,7 +166,7 @@ class UcmPDTest(unittest.TestCase):
                 mgr, args, pd.DisaggregationMode.PREFILL, SimpleNamespace()
             )
         self.assertTrue(any("asu_wait_timeout_ms" in msg for msg in cm.output))
-        self.assertEqual(len(observers), 1)
+        self.assertTrue(mgr.write_tracker._attached)
         self.assertIs(tree_cache._ucm_pd_manager, mgr)
 
     def test_layer_split_decode_waits_for_all_cp_ranks_before_prefetch(self):

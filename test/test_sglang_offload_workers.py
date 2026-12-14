@@ -6,13 +6,17 @@ import threading
 import time
 import types
 import unittest
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
+from functools import wraps
 
 from common.sglang_utils import linker_module, load_source
 
 tracker_module = load_source(
     "ucm/integration/sglang/offload_write_tracker.py",
+    deque=collections.deque,
     Future=Future,
+    ThreadPoolExecutor=ThreadPoolExecutor,
+    wraps=wraps,
     PoolName=linker_module.PoolName,
     PoolTransfer=linker_module.PoolTransfer,
 )
@@ -34,7 +38,6 @@ class OffloadWorkerTest(unittest.TestCase):
         obj = object.__new__(linker_module.UcmDirectLinker)
         obj._tp_rank, obj._closed = 0, False
         obj._offload_queue, obj._offload_results = queue.Queue(), queue.Queue()
-        obj._offload_observer = None
         obj._load_queue, obj._completed_loads = queue.Queue(), queue.Queue()
         obj._load_results, obj._lookup_progress, obj._pending_loads = {}, {}, {}
         obj.layer_done_counter = types.SimpleNamespace(reset=lambda: None)
@@ -98,73 +101,6 @@ class OffloadWorkerTest(unittest.TestCase):
             linker_module._OffloadWork([key], [index_event, kv_event])
         )
 
-    def test_tail_result_does_not_enter_pc_completion_queue(self):
-        tail = Future()
-        self.obj._offload_queue.put(
-            linker_module._OffloadWork(
-                ["A"], [types.SimpleNamespace(synchronize=lambda: None)], tail
-            )
-        )
-        self.complete["A"].set()
-        self.assertTrue(tail.result(timeout=2))
-        self.assertTrue(self.obj._offload_results.empty())
-
-    def test_tail_check_and_wait_failures_settle_false_and_reap_handles(self):
-        self.check_fail.update(("A", "B"))
-        self.wait_fail.add("B")
-        index_event = types.SimpleNamespace(synchronize=lambda: None)
-        first, second = Future(), Future()
-        with self.assertLogs(linker_module.logger, level="ERROR"):
-            self.obj._offload_queue.put(
-                linker_module._OffloadWork(["A"], [index_event], first)
-            )
-            self.obj._offload_queue.put(
-                linker_module._OffloadWork(["B"], [index_event], second)
-            )
-            self.assertIs(first.result(timeout=2), False)
-            self.assertIs(second.result(timeout=2), False)
-        self.assertTrue(self.waited["A"].is_set())
-        self.assertTrue(self.waited["B"].is_set())
-        self.assertTrue(self.obj._offload_results.empty())
-
-    def test_cancelled_tail_is_never_submitted(self):
-        tail = Future()
-        tail.cancel()
-        self.obj._offload_queue.put(linker_module._OffloadWork(["A"], [], tail))
-        self.enqueue("B")
-        self.assertTrue(self.submitted["B"].wait(2))
-        self.assertFalse(self.submitted["A"].is_set())
-        self.assertTrue(self.obj._offload_results.empty())
-
-    def test_offload_observer_receives_success_and_failure_callbacks(self):
-        done_events = []
-
-        class _Observer:
-            def on_enqueue(self, transfers):
-                return tuple(transfers)
-
-            def on_done(self, token, success):
-                done_events.append((token, success))
-
-            def on_worker_exit(self):
-                pass
-
-        self.obj.set_offload_observer(_Observer())
-        self.wait_fail.add("B")
-        index_event = types.SimpleNamespace(synchronize=lambda: None)
-        self.obj._offload_queue.put(
-            linker_module._OffloadWork(["A"], [index_event], observer_token=("A",))
-        )
-        self.obj._offload_queue.put(
-            linker_module._OffloadWork(["B"], [index_event], observer_token=("B",))
-        )
-        self.complete["A"].set()
-        self.complete["B"].set()
-        with self.assertLogs(linker_module.logger, level="ERROR"):
-            self.assertIs(self.obj._offload_results.get(timeout=2), True)
-            self.assertIs(self.obj._offload_results.get(timeout=2), False)
-        self.assertEqual(done_events, [(("A",), True), (("B",), False)])
-
     def test_pending_tasks_do_not_block_new_submissions(self):
         self.enqueue("A")
         self.enqueue("B")
@@ -226,54 +162,169 @@ class OffloadWorkerTest(unittest.TestCase):
         self.assertTrue(self.submitted["B"].wait(2))
         # Cleanup completes the tasks, calls reset/close and checks both joins.
 
-    def test_offload_write_tracker_waits_for_inflight_concurrent_and_committed_keys(
-        self,
-    ):
-        looked_up = []
-        self.obj._expand = lambda transfers: transfers
-        self.obj.adapter.lookup = lambda probes, keys: (
-            looked_up.append(list(keys)) or ([0] if "missing" in keys else [len(keys)])
-        )
-        tracker = tracker_module.OffloadWriteTracker(self.obj)
-        self.obj.set_offload_observer(tracker)
 
+class OffloadWriteTrackerTest(unittest.TestCase):
+    def _make_linker(self):
+        offload_results = queue.Queue()
+        submitted = []
+        waited = []
+        looked_up = []
+
+        class _StubLinker:
+            def __init__(self):
+                self._closed = False
+                self._tp_rank = 0
+                self._offload_results = offload_results
+                self.wait_fail = set()
+                self.submit_gate = None
+                self.adapter = types.SimpleNamespace(
+                    supports_transfer_prerequisite=True,
+                    lookup=lambda probes, keys: (
+                        looked_up.append(list(keys))
+                        or ([0] if "missing" in keys else [len(keys)])
+                    ),
+                    submit_offload=self._submit_offload,
+                    wait=self._wait,
+                )
+
+            def _submit_offload(self, transfers, prerequisite_handle=0):
+                if self.submit_gate is not None:
+                    self.submit_gate.wait(2)
+                key = transfers[0].keys[0]
+                submitted.append((key, prerequisite_handle))
+                return [key]
+
+            def _wait(self, tasks):
+                waited.extend(tasks)
+                for key in tasks:
+                    if key in self.wait_fail:
+                        raise RuntimeError("wait failed")
+
+            def _expand(self, transfers, **kwargs):
+                return transfers
+
+            def _page_transfers(self, transfers, for_io=False):
+                return transfers
+
+            def _freeze_gc_once(self):
+                pass
+
+            def _record_transfer_events(self):
+                return [types.SimpleNamespace(cuda_event=99, synchronize=lambda: None)]
+
+            def _wait_transfer_events(self, events):
+                return events[0].cuda_event
+
+            def offload(self, transfers):
+                return bool(transfers)
+
+            def pop_completed_offload(self):
+                return self._offload_results.get_nowait()
+
+            def reset(self):
+                pass
+
+            def close(self):
+                self._closed = True
+
+        return _StubLinker(), offload_results, submitted, waited, looked_up
+
+    def test_attach_tracks_fifo_concurrent_writers_and_committed_lookup(self):
+        linker, results, _, _, looked_up = self._make_linker()
+        tracker = tracker_module.OffloadWriteTracker(linker).attach()
+
+        # Committed hit succeeds immediately; committed miss fails immediately.
         self.assertIs(tracker.wait_keys(["present"]).result(timeout=2), True)
         self.assertIs(tracker.wait_keys(["missing"]).result(timeout=2), False)
-        self.assertEqual(looked_up[-2:], [["present"], ["missing"]])
+        self.assertEqual(looked_up, [["present"], ["missing"]])
 
-        tok1 = tracker.on_enqueue(
-            [linker_module.PoolTransfer(linker_module.PoolName.KV, keys=["A"])]
+        # Two concurrent writers for key "A" + one failing write for key "B".
+        self.assertTrue(
+            linker.offload(
+                [linker_module.PoolTransfer(linker_module.PoolName.KV, keys=["A"])]
+            )
         )
-        tok2 = tracker.on_enqueue(
-            [linker_module.PoolTransfer(linker_module.PoolName.KV, keys=["A"])]
+        self.assertTrue(
+            linker.offload(
+                [linker_module.PoolTransfer(linker_module.PoolName.KV, keys=["A"])]
+            )
         )
-        wait_ok = tracker.wait_keys(["present", "A"])
-        wait_miss = tracker.wait_keys(["missing", "A"])
-        self.assertFalse(wait_ok.done())
-        self.assertFalse(wait_miss.done())
+        self.assertTrue(
+            linker.offload(
+                [linker_module.PoolTransfer(linker_module.PoolName.KV, keys=["B"])]
+            )
+        )
 
-        index_event = types.SimpleNamespace(synchronize=lambda: None)
-        self.obj._offload_queue.put(
-            linker_module._OffloadWork(["A"], [index_event], observer_token=tok1)
-        )
-        self.obj._offload_queue.put(
-            linker_module._OffloadWork(["B"], [index_event], observer_token=tok2)
-        )
-        self.complete["A"].set()
-        self.assertIs(self.obj._offload_results.get(timeout=2), True)
-        self.assertFalse(wait_ok.done())
-        self.complete["B"].set()
-        self.assertIs(self.obj._offload_results.get(timeout=2), True)
-        self.assertIs(wait_ok.result(timeout=2), True)
-        self.assertIs(wait_miss.result(timeout=2), False)
+        wait_a = tracker.wait_keys(["present", "A"])
+        wait_miss_a = tracker.wait_keys(["missing", "A"])
+        wait_b = tracker.wait_keys(["B"])
+        self.assertFalse(wait_a.done())
+        self.assertFalse(wait_miss_a.done())
+        self.assertFalse(wait_b.done())
 
-        tok3 = tracker.on_enqueue(
-            [linker_module.PoolTransfer(linker_module.PoolName.KV, keys=["C"])]
+        results.put(True)
+        self.assertIs(linker.pop_completed_offload(), True)
+        self.assertFalse(wait_a.done())
+
+        results.put(True)
+        self.assertIs(linker.pop_completed_offload(), True)
+        self.assertIs(wait_a.result(timeout=2), True)
+        self.assertIs(wait_miss_a.result(timeout=2), False)
+
+        results.put(False)
+        self.assertIs(linker.pop_completed_offload(), False)
+        self.assertIs(wait_b.result(timeout=2), False)
+
+        # Reset fails any unpopped in-flight receipts.
+        self.assertTrue(
+            linker.offload(
+                [linker_module.PoolTransfer(linker_module.PoolName.KV, keys=["C"])]
+            )
         )
-        self.assertIsNotNone(tok3)
-        wait_exit = tracker.wait_keys(["C"])
-        tracker.on_worker_exit()
-        self.assertIs(wait_exit.result(timeout=2), False)
+        wait_c = tracker.wait_keys(["C"])
+        linker.reset()
+        self.assertIs(wait_c.result(timeout=2), False)
+        linker.close()
+
+    def test_offload_async_isolates_fifo_handles_failure_and_cancel(self):
+        linker, results, submitted, waited, _ = self._make_linker()
+        tracker = tracker_module.OffloadWriteTracker(linker).attach()
+        self.addCleanup(linker.close)
+
+        # Successful async offload does not enter PC offload results queue.
+        ok_future = tracker.offload_async(
+            [linker_module.PoolTransfer(linker_module.PoolName.KV, keys=["tail1"])]
+        )
+        self.assertIs(ok_future.result(timeout=2), True)
+        self.assertEqual(submitted[-1], ("tail1", 99))
+        self.assertEqual(waited[-1], "tail1")
+        self.assertTrue(results.empty())
+
+        # Wait failure settles to False without raising.
+        linker.wait_fail.add("tail_err")
+        with self.assertLogs(tracker_module.logger, level="ERROR"):
+            err_future = tracker.offload_async(
+                [
+                    linker_module.PoolTransfer(
+                        linker_module.PoolName.KV, keys=["tail_err"]
+                    )
+                ]
+            )
+            self.assertIs(err_future.result(timeout=2), False)
+
+        # Queued async offload can be cancelled before it starts running.
+        linker.submit_gate = threading.Event()
+        first = tracker.offload_async(
+            [linker_module.PoolTransfer(linker_module.PoolName.KV, keys=["block"])]
+        )
+        second = tracker.offload_async(
+            [linker_module.PoolTransfer(linker_module.PoolName.KV, keys=["skip"])]
+        )
+        self.assertTrue(second.cancel())
+        linker.submit_gate.set()
+        self.assertIs(first.result(timeout=2), True)
+        self.assertNotIn("skip", [k for k, _ in submitted])
+        self.assertTrue(results.empty())
 
 
 if __name__ == "__main__":

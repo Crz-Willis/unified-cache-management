@@ -88,7 +88,6 @@ linker_module = load_source(
             "UcmDirectStoreAdapter",
             "UcmLayerTransfer",
             "UcmPoolMetadata",
-            "UnquiescedTransferError",
         )
     },
 )

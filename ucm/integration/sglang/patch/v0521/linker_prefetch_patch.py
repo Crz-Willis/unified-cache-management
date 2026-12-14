@@ -13,8 +13,6 @@ from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 
-from ucm.integration.sglang.ucm_direct_store_adapter import UnquiescedTransferError
-
 from .decode_prefetch_patch import _insert_stored
 
 logger = logging.getLogger(__name__)
@@ -153,26 +151,20 @@ def _check_prefetch_events(wrapper, *, synchronize=True):
         future = state.future
         done = future is None or future.done()
         landed = False
-        quiescent = True
         if done and future is not None and not future.cancelled():
             try:
                 landed = future.result() is True
-            except UnquiescedTransferError:
-                logger.exception(
-                    "UCM Decode prefetch is still unconfirmed for %s", request
-                )
-                quiescent = False
             except Exception:
                 logger.exception("UCM Decode prefetch failed for %s", request)
-        verdicts.append([done, landed and not state.discard, quiescent])
+        verdicts.append([done, landed and not state.discard])
     if synchronize:
         verdicts = _min(wrapper.cache, verdicts)
-    for (request, _), (done, publish, quiescent) in zip(pending, verdicts, strict=True):
+    for (request, _), (done, publish) in zip(pending, verdicts, strict=True):
         if done:
-            wrapper._finish_prefetch(request, publish=publish, quiescent=quiescent)
+            wrapper._finish_prefetch(request, publish=publish)
 
 
-def _finish_prefetch(wrapper, request, *, publish, quiescent):
+def _finish_prefetch(wrapper, request, *, publish):
     state = wrapper._ucm_prefetches[request]
     cache = wrapper.cache
     slots = state.slots
@@ -200,10 +192,7 @@ def _finish_prefetch(wrapper, request, *, publish, quiescent):
                 result.device_indices[start:],
             )
         elif slots is not None:
-            if quiescent:
-                cache.token_to_kv_pool_allocator.free(slots)
-            else:
-                wrapper._ucm_prefetch_quarantine.append(slots)
+            cache.token_to_kv_pool_allocator.free(slots)
     finally:
         cache.dec_lock_ref(state.anchor, state.anchor_lock)
     state.slots = None
@@ -241,7 +230,7 @@ def _prefetch_size(wrapper, pool):
         len(state.slots)
         for state in wrapper._ucm_prefetches.values()
         if state.slots is not None
-    ) + sum(len(slots) for slots in wrapper._ucm_prefetch_quarantine)
+    )
 
 
 def apply():
@@ -263,7 +252,6 @@ def apply():
     def init(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
         self._ucm_prefetches = {}
-        self._ucm_prefetch_quarantine = []
 
     def after_io_stops(original, *, resetting):
         @wraps(original)
@@ -273,8 +261,8 @@ def apply():
             original(self)
             # Closing a single worker must not enter attention collectives.
             self.check_prefetch_events(synchronize=resetting)
-            if resetting and (self._ucm_prefetches or self._ucm_prefetch_quarantine):
-                raise RuntimeError("Cannot reset UCM PD with unconfirmed device I/O")
+            if resetting and self._ucm_prefetches:
+                raise RuntimeError("Cannot reset UCM PD with active prefetch I/O")
 
         return finish
 

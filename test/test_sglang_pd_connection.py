@@ -1,12 +1,12 @@
 import ctypes
-import threading
+import logging
 import unittest
 from concurrent.futures import Future
 from dataclasses import field
 from types import SimpleNamespace
 
 import numpy as np
-from common.sglang_utils import adapter_module, linker_module, load_source
+from common.sglang_utils import linker_module, load_source
 
 poll = SimpleNamespace(
     Failed=0, Bootstrapping=1, WaitingForInput=2, Transferring=3, Success=4
@@ -18,14 +18,16 @@ pd = load_source(
     Future=Future,
     KVPoll=poll,
     KVArgs=object,
-    CommonKVManager=object,
+    CommonKVManager=type(
+        "CommonKVManager", (), {"__init__": lambda self, *a, **kw: None}
+    ),
     CommonKVBootstrapServer=object,
     CommonKVReceiver=object,
     CommonKVSender=object,
+    DisaggregationMode=SimpleNamespace(PREFILL="prefill", DECODE="decode"),
     KVTransferDestination=SimpleNamespace(DEVICE="device"),
     PoolName=SimpleNamespace(KV="kv"),
     PoolTransfer=lambda name, **kwargs: SimpleNamespace(name=name, **kwargs),
-    UnquiescedTransferError=adapter_module.UnquiescedTransferError,
 )
 
 
@@ -93,7 +95,7 @@ class UcmPDTest(unittest.TestCase):
         loads[1][2].set_result(True)
         self.assertEqual(mgr.poll_decode(room), poll.Success)
 
-    def test_abort_cancels_queued_io_but_holds_unquiesced_pages(self):
+    def test_abort_cancels_queued_io_and_releases_once_done(self):
         mgr, room = self.manager, self.room
         state = mgr.decode_rooms[room] = pd._DecodeRoom(np.empty(0), [], 0)
         running, queued = Future(), Future()
@@ -102,18 +104,92 @@ class UcmPDTest(unittest.TestCase):
         mgr.abort_decode(room, "test")
         self.assertTrue(queued.cancelled())
         self.assertFalse(mgr.is_abort_release_safe(room, 0))
-        running.set_exception(pd.UnquiescedTransferError("timed out"))
-        self.assertFalse(mgr.is_abort_release_safe(room, 0))
+        running.set_result(False)
+        self.assertTrue(mgr.is_abort_release_safe(room, 0))
 
-    def test_prefill_tail_unknown_io_fails_without_releasing_source(self):
+    def test_prefill_aborted_tail_settles_to_failed_once_done(self):
         mgr, room = self.manager, self.room
         tail = Future()
-        tail.set_exception(pd.UnquiescedTransferError("timed out"))
         chunk = pd._OffloadChunk(0, ["tail"], None, tail, True, 0)
         state = pd._PrefillRoom(chunks=[chunk], aborted=True)
-        with self.assertRaisesRegex(pd.UnquiescedTransferError, "unsafe to release"):
-            mgr.poll_prefill(room, state)
-        self.assertNotEqual(mgr.check_status(room), poll.Failed)
+        self.assertEqual(mgr.poll_prefill(room, state), poll.Transferring)
+        tail.set_result(False)
+        self.assertEqual(mgr.poll_prefill(room, state), poll.Failed)
+        self.assertEqual(mgr.check_status(room), poll.Failed)
+
+    def test_pd_write_tracker_waits_for_concurrent_writers_and_committed_miss(self):
+        looked_up = []
+
+        class _StubAdapter:
+            def lookup(self, probes, keys):
+                looked_up.append(list(keys))
+                return [0] if "missing" in keys else [len(keys)]
+
+        linker = SimpleNamespace(
+            _expand=lambda transfers: transfers,
+            _page_transfers=lambda transfers, for_io=False: transfers,
+            adapter=_StubAdapter(),
+        )
+        tracker = pd._PdWriteTracker(linker)
+        tok1 = tracker.on_enqueue([pd.PoolTransfer(pd.PoolName.KV, keys=["A"])])
+        tok2 = tracker.on_enqueue([pd.PoolTransfer(pd.PoolName.KV, keys=["A"])])
+
+        miss_wait = tracker.wait_pc_keys(["missing", "A"])
+        self.assertEqual(looked_up[-1], ["missing"])
+        self.assertFalse(miss_wait.done())
+
+        tracker.on_done(tok1, True)
+        self.assertFalse(miss_wait.done())
+        tracker.on_done(tok2, True)
+        self.assertTrue(miss_wait.done())
+        self.assertFalse(miss_wait.result())
+
+        hit_wait = tracker.wait_pc_keys(["present"])
+        self.assertTrue(hit_wait.done())
+        self.assertTrue(hit_wait.result())
+
+        tok3 = tracker.on_enqueue([pd.PoolTransfer(pd.PoolName.KV, keys=["B"])])
+        exit_wait = tracker.wait_pc_keys(["B"])
+        self.assertIsNotNone(tok3)
+        tracker.on_worker_exit()
+        self.assertTrue(exit_wait.done())
+        self.assertFalse(exit_wait.result())
+
+    def test_short_asu_wait_timeout_logs_warning(self):
+        observers = []
+        linker = SimpleNamespace(
+            adapter=SimpleNamespace(
+                _store_config={
+                    "store_pipeline": "ASU",
+                    "asu_wait_timeout_ms": 100,
+                }
+            ),
+            set_offload_observer=observers.append,
+        )
+        tree_cache = SimpleNamespace()
+        args = SimpleNamespace(
+            shared_linker=linker,
+            num_draft_entries=0,
+            tree_cache=tree_cache,
+            aux_data_ptrs=[123],
+            bootstrap_room_pointer=123,
+        )
+        mgr = object.__new__(pd.UcmKVManager)
+        mgr.is_mla_backend = False
+        mgr.pp_size = 1
+        mgr.dcp_size = 1
+        mgr.attn_cp_size = 1
+        mgr.enable_all_cp_ranks_for_transfer = False
+        mgr.request_status = {}
+        mgr.prefill_rooms = {}
+        mgr.decode_rooms = {}
+        with self.assertLogs(pd.logger, level=logging.WARNING) as cm:
+            pd.UcmKVManager.__init__(
+                mgr, args, pd.DisaggregationMode.PREFILL, SimpleNamespace()
+            )
+        self.assertTrue(any("asu_wait_timeout_ms" in msg for msg in cm.output))
+        self.assertEqual(len(observers), 1)
+        self.assertIs(tree_cache._ucm_pd_manager, mgr)
 
     def test_layer_split_decode_waits_for_all_cp_ranks_before_prefetch(self):
         mgr, room = self.manager, self.room
@@ -221,8 +297,6 @@ class UcmPDTest(unittest.TestCase):
 
     def test_layerwise_linker_wait_pc_keys_waits_for_receipts_and_empty_shard(self):
         linker = object.__new__(linker_module.UcmLayerWiseLinker)
-        linker._pc_lock = threading.Lock()
-        linker._inflight_pc_keys = {}
         receipt = Future()
         linker._page_receipts = {"k0": {1: receipt}}
         linker._owned_layers = (0, 1)
@@ -232,8 +306,9 @@ class UcmPDTest(unittest.TestCase):
         linker.adapter = SimpleNamespace(
             lookup=lambda probes, keys: lookup_calls.append(list(keys)) or [len(keys)]
         )
+        tracker = pd._PdWriteTracker(linker)
 
-        wait_future = linker.wait_pc_keys(["k0"])
+        wait_future = tracker.wait_pc_keys(["k0"])
         self.assertFalse(wait_future.done())
         self.assertEqual(lookup_calls, [])
         receipt.set_result(True)
@@ -242,7 +317,7 @@ class UcmPDTest(unittest.TestCase):
 
         # Empty-shard CP ranks resolve immediately without invoking lookup.
         linker._owned_layers = ()
-        empty_future = linker.wait_pc_keys(["missing"])
+        empty_future = tracker.wait_pc_keys(["missing"])
         self.assertTrue(empty_future.done())
         self.assertTrue(empty_future.result())
         self.assertEqual(lookup_calls, [])

@@ -7,7 +7,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
-from common.sglang_utils import adapter_module, load_source
+from common.sglang_utils import load_source
 
 
 class RadixKey(tuple):
@@ -41,7 +41,6 @@ linker_patch = load_source(
     PoolTransfer=lambda name, **kwargs: SimpleNamespace(name=name, **kwargs),
     get_storage_hash_str=lambda ids, last, page_size: ids[::page_size],
     _insert_stored=insert,
-    UnquiescedTransferError=adapter_module.UnquiescedTransferError,
 )
 
 
@@ -69,9 +68,7 @@ class WrapperPrefetchTest(unittest.TestCase):
             device_indices=self.cache.device_indices, last_device_node=2
         )
         self.future = Future()
-        self.wrapper = Mock(
-            cache=self.cache, _ucm_prefetches={}, _ucm_prefetch_quarantine=[]
-        )
+        self.wrapper = Mock(cache=self.cache, _ucm_prefetches={})
         self.wrapper.cache_linker.lookup.return_value = [1]
         self.wrapper.cache_linker.prefetch.return_value = self.future
         self.wrapper._sync_restorable_prefix.return_value = 1
@@ -122,14 +119,13 @@ class WrapperPrefetchTest(unittest.TestCase):
         self.assertEqual(self.start(), 0)
         self.wrapper.cache_linker.prefetch.assert_called_once()
 
-    def test_uncertain_writes_quarantine_slots(self):
+    def test_failed_prefetch_frees_slots(self):
         self.assertEqual(self.start(), 4)
-        self.future.set_exception(adapter_module.UnquiescedTransferError("native"))
-        with self.assertLogs(linker_patch.logger, level="ERROR"):
-            linker_patch._check_prefetch_events(self.wrapper)
+        self.future.set_result(False)
+        linker_patch._check_prefetch_events(self.wrapper)
         self.assertIsNone(linker_patch._take_prefetched_prefix(self.wrapper, "attempt"))
-        self.cache.token_to_kv_pool_allocator.free.assert_not_called()
-        self.assertEqual(linker_patch._prefetch_size(self.wrapper, pool.KV), 4)
+        self.cache.token_to_kv_pool_allocator.free.assert_called_once()
+        self.assertEqual(linker_patch._prefetch_size(self.wrapper, pool.KV), 0)
 
     def test_close_reaps_local_prefetch_without_attention_collective(self):
         class BaseLinker:
@@ -376,7 +372,6 @@ class FlushCacheGuardTest(unittest.TestCase):
         request_status=None,
         decode_rooms=None,
         prefetches=None,
-        quarantine=None,
     ):
         manager = SimpleNamespace(
             request_status=dict(request_status or {}),
@@ -384,7 +379,6 @@ class FlushCacheGuardTest(unittest.TestCase):
         )
         wrapper = SimpleNamespace(
             _ucm_prefetches=dict(prefetches or {}),
-            _ucm_prefetch_quarantine=list(quarantine or []),
         )
         cache = Mock(
             _ucm_pd_manager=manager,
@@ -402,8 +396,8 @@ class FlushCacheGuardTest(unittest.TestCase):
         cache.reset.assert_not_called()
         self.assertEqual(sched.flushed, 0)
 
-    def test_flush_rejects_safely_with_quarantined_prefetch(self):
-        cache = self._make_cache(quarantine=[np.arange(4)])
+    def test_flush_rejects_safely_with_active_prefetch(self):
+        cache = self._make_cache(prefetches={"attempt": "state"})
         sched = self.Scheduler(cache)
         self.assertFalse(sched.is_fully_idle())
         with self.assertLogs(self.patch_module.logger, level="WARNING"):

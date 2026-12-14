@@ -22,7 +22,7 @@ def _is_ucm_reset_managed(cache):
     if getattr(cache, "_ucm_pd_manager", None) is not None:
         return True
     wrapper = getattr(cache, "linker", None)
-    return wrapper is not None and hasattr(wrapper, "_ucm_prefetch_quarantine")
+    return wrapper is not None and hasattr(wrapper, "_ucm_prefetches")
 
 
 def _ucm_reset_blockers(cache):
@@ -40,9 +40,6 @@ def _ucm_reset_blockers(cache):
         prefetches = getattr(wrapper, "_ucm_prefetches", None)
         if prefetches:
             blockers["prefetches"] = len(prefetches)
-        quarantine = getattr(wrapper, "_ucm_prefetch_quarantine", None)
-        if quarantine:
-            blockers["quarantine"] = len(quarantine)
     return blockers
 
 

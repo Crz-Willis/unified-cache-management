@@ -37,7 +37,6 @@ from ucm.integration.sglang.ucm_direct_store_adapter import (
     UcmDirectStoreAdapter,
     UcmLayerTransfer,
     UcmPoolMetadata,
-    UnquiescedTransferError,
 )
 from ucm.logger import init_logger
 
@@ -97,10 +96,7 @@ class _PendingOffload:
     ready_events: list[object]
     result: bool | None = None
     future: Future[bool] | None = None
-    pc_keys: tuple[str, ...] = ()
-    pc_receipt: Future[bool] | None = None
-    protect_source: bool = False
-    error: UnquiescedTransferError | None = None
+    observer_token: object = None
     receipts: set[Future[bool]] | None = None
 
 
@@ -109,8 +105,7 @@ class _OffloadWork:
     transfers: list[PoolTransfer]
     events: list[object]
     future: Future[bool] | None = None
-    pc_keys: tuple[str, ...] = ()
-    pc_receipt: Future[bool] | None = None
+    observer_token: object = None
 
 
 @dataclass(frozen=True)
@@ -133,15 +128,6 @@ class _PrefetchLoad:
     future: Future[bool]
 
 
-def _complete_transfer_future(
-    future: Future[bool], success: bool, error: BaseException | None
-) -> None:
-    if error is None:
-        future.set_result(success)
-    else:
-        future.set_exception(error)
-
-
 class UcmDirectLinker(UnifiedCacheLinker):
     """Link SGLang's L1 cache pools to a UCM Store adapter.
 
@@ -149,9 +135,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
     created from the UCM configuration.
     """
 
-    _track_pd_writes = False
-    _protect_pc_write_sources = False
-    _protect_prefetch_targets = False
     _attn_cp_rank = 0
 
     def __init__(
@@ -216,12 +199,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
         )
         self._load_results: dict[int, Future[bool]] = {}
         self._offload_queue: Queue[_OffloadWork | _LayerPut | _NodeAck | None] = Queue()
-        self._pc_lock = threading.Lock()
-        self._inflight_pc_keys: dict[str, set[Future[bool]]] = {}
-        self._track_pd_writes = False
-        self._protect_pc_write_sources = False
-        self._protect_prefetch_targets = False
-        self._offload_results: Queue[bool | UnquiescedTransferError] = Queue()
+        self._offload_observer: Any = None
+        self._offload_results: Queue[bool] = Queue()
         self._lookup_progress: OrderedDict[str, _LookupProgress] = OrderedDict()
 
         self._tp_rank = 0
@@ -942,7 +921,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 else:
                     counter_index, pending, ready_events = task
                 landed = True
-                unquiesced = None
                 active_layer = -1
                 reported_failure = False
 
@@ -972,17 +950,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                     # can start computing before the entire batch is submitted.
                     in_flight: dict[int, list[Any]] = {}
                     next_complete = 0
-                    require_quiescence = prefetch and getattr(
-                        self, "_protect_prefetch_targets", False
-                    )
-                    wait_tasks = (
-                        self.adapter.wait_until_quiescent
-                        if require_quiescence
-                        else self.adapter.wait
-                    )
                     submit_options = {}
-                    if require_quiescence:
-                        submit_options["require_quiescence"] = True
                     if layer_split:
                         submit_options["on_submit_error"] = report_failure
                     try:
@@ -1014,7 +982,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                                     logged_completion = True
                                 if not all(self.adapter.check(t) for t in tasks):
                                     break
-                                wait_tasks(in_flight.pop(next_complete))
+                                self.adapter.wait(in_flight.pop(next_complete))
                                 if not prefetch:
                                     self.layer_done_counter.complete(
                                         counter_index, next_complete
@@ -1035,7 +1003,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                                     prefetch,
                                 )
                                 logged_completion = True
-                            wait_tasks(tasks)
+                            self.adapter.wait(tasks)
                             if not prefetch:
                                 self.layer_done_counter.complete(
                                     counter_index, active_layer
@@ -1049,14 +1017,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         # tasks writing into device slots after this batch ends.
                         for drain_layer, tasks in in_flight.items():
                             try:
-                                wait_tasks(tasks)
-                            except Exception as error:
-                                if (
-                                    require_quiescence
-                                    and isinstance(error, UnquiescedTransferError)
-                                    and unquiesced is None
-                                ):
-                                    unquiesced = error
+                                self.adapter.wait(tasks)
+                            except Exception:
                                 logger.exception(
                                     "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] "
                                     "[CacheLoad] cleanup_failed request_ids=%s "
@@ -1070,8 +1032,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
                                 )
                 except BaseException as error:
                     landed = False
-                    if isinstance(error, UnquiescedTransferError):
-                        unquiesced = error
                     if layer_split:
                         report_failure(error)
                     elif not prefetch:
@@ -1090,7 +1050,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                     )
                 finally:
                     if prefetch:
-                        _complete_transfer_future(task.future, landed, unquiesced)
+                        task.future.set_result(landed)
                     elif self._requires_load_finish:
                         self._load_results[counter_index].set_result(landed)
                     elif landed or not layer_split:
@@ -1186,78 +1146,16 @@ class UcmDirectLinker(UnifiedCacheLinker):
             self._offload_queue.put(_OffloadWork([], []))
             return True
         ready_events = self._record_transfer_events()
-        keys: tuple[str, ...] = ()
-        receipt: Future[bool] | None = None
-        if getattr(self, "_track_pd_writes", False):
-            # wait_pc_keys tracks page hashes via the primary KV pool.
-            keys = tuple(
-                key
-                for transfer in selected
-                if transfer.name == PoolName.KV
-                for key in transfer.keys
-            )
-            if keys:
-                receipt = Future()
-                with self._pc_lock:
-                    for key in keys:
-                        self._inflight_pc_keys.setdefault(key, set()).add(receipt)
+        observer = getattr(self, "_offload_observer", None)
+        token = observer.on_enqueue(selected) if observer is not None else None
         self._offload_queue.put(
-            _OffloadWork(selected, ready_events, pc_keys=keys, pc_receipt=receipt)
+            _OffloadWork(selected, ready_events, observer_token=token)
         )
         return True
 
-    def configure_pd_role(self, *, is_prefill: bool) -> None:
-        """Enable role-specific PD write tracking and quiescence protection."""
-        self._track_pd_writes = is_prefill
-        self._protect_pc_write_sources = is_prefill
-        self._protect_prefetch_targets = not is_prefill
-
-    def _collect_pc_waiters(
-        self, page_hashes: list[str]
-    ) -> tuple[set[Future[bool]], list[str]]:
-        if getattr(self, "_owned_layers", None) == ():
-            return set(), []
-        pending: set[Future[bool]] = set()
-        committed: list[str] = []
-        with self._pc_lock:
-            for key in page_hashes:
-                receipts = self._inflight_pc_keys.get(key)
-                if receipts:
-                    pending.update(receipts)
-                else:
-                    committed.append(key)
-        return pending, committed
-
-    def wait_pc_keys(self, page_hashes: list[str]) -> Future[bool]:
-        """Wait for in-flight writes and verify keys that have no local receipt."""
-        result: Future[bool] = Future()
-        pending, committed = self._collect_pc_waiters(page_hashes)
-        committed_ok = True
-        if committed:
-            transfers = self._expand([PoolTransfer(PoolName.KV, keys=committed)])
-            probes = self._page_transfers(transfers, for_io=False)
-            hits = self.adapter.lookup(probes, committed) if probes else []
-            if not hits or hits[-1] != len(committed):
-                committed_ok = False
-
-        lock = threading.Lock()
-
-        def complete(_=None):
-            with lock:
-                if not result.done() and all(future.done() for future in pending):
-                    for future in pending:
-                        error = future.exception()
-                        if error is not None:
-                            result.set_exception(error)
-                            return
-                    result.set_result(
-                        committed_ok and all(future.result() for future in pending)
-                    )
-
-        for future in pending:
-            future.add_done_callback(complete)
-        complete()
-        return result
+    def set_offload_observer(self, observer: Any) -> None:
+        """Attach an observer notified on offload enqueue, completion, and worker exit."""
+        self._offload_observer = observer
 
     def offload_async(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
         if self._closed or not self._offload_thread.is_alive():
@@ -1293,18 +1191,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
             if not expanded:
                 pending.result = True
                 return
-            protect_source = task.future is not None or getattr(
-                self, "_protect_pc_write_sources", False
-            )
-            pending.protect_source = protect_source
             try:
                 prerequisite_handle = self._wait_transfer_events(ready_events)
                 pending.transfers = self._page_transfers(expanded, for_io=True)
-                quiescence = {"require_quiescence": True} if protect_source else {}
                 pending.tasks = self.adapter.submit_offload(
                     pending.transfers,
                     prerequisite_handle=prerequisite_handle,
-                    **quiescence,
                 )
                 if layer_split:
                     if not logged_completion and pending.tasks:
@@ -1316,43 +1208,28 @@ class UcmDirectLinker(UnifiedCacheLinker):
                             pending.sequence,
                         )
                         logged_completion = True
-                    if protect_source:
-                        self.adapter.wait_until_quiescent(pending.tasks)
-                    else:
-                        self.adapter.wait(pending.tasks)
+                    self.adapter.wait(pending.tasks)
                     pending.result = True
-            except BaseException as error:
+            except BaseException:
                 logger.exception(
                     "UCM offload failed tp_rank=%d node=%d",
                     self._tp_rank,
                     pending.sequence,
                 )
                 pending.result = False
-                if isinstance(error, UnquiescedTransferError):
-                    pending.error = error
             else:
                 # Keep address arrays and events alive until the tasks are reaped.
                 pending.ready_events = ready_events
 
-        def settle_pc_receipt(
-            pc_keys: tuple[str, ...],
-            pc_receipt: Future[bool] | None,
-            success: bool,
-            error: BaseException | None,
-        ) -> None:
-            if pc_receipt is None:
+        def notify_done(token: object, success: bool) -> None:
+            observer = getattr(self, "_offload_observer", None)
+            if token is None or observer is None:
                 return
-            with self._pc_lock:
-                for key in pc_keys:
-                    bucket = self._inflight_pc_keys.get(key)
-                    if bucket is not None:
-                        bucket.discard(pc_receipt)
-                        if not bucket:
-                            self._inflight_pc_keys.pop(key, None)
-            if not pc_receipt.done():
-                _complete_transfer_future(pc_receipt, success, error)
+            try:
+                observer.on_done(token, success)
+            except Exception:
+                logger.exception("UCM offload observer on_done failed")
 
-        worker_error: BaseException | None = None
         try:
             while True:
                 try:
@@ -1394,8 +1271,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         pending.receipts = task.receipts
                     else:
                         pending.future = task.future
-                        pending.pc_keys = task.pc_keys
-                        pending.pc_receipt = task.pc_receipt
+                        pending.observer_token = task.observer_token
                         submit(pending, task)
 
                 now = time.perf_counter()
@@ -1411,19 +1287,13 @@ class UcmDirectLinker(UnifiedCacheLinker):
                             continue
                         if (receipts := pending.receipts) is not None:
                             if all(f.done() for f in receipts):
-                                for f in receipts:
-                                    err = f.exception()
-                                    if isinstance(err, UnquiescedTransferError):
-                                        pending.error = err
-                                        pending.result = False
-                                        break
-                                    if err is not None or not f.result():
-                                        pending.result = False
-                                        break
-                                if pending.result is None:
-                                    pending.result = True
+                                pending.result = all(
+                                    not f.cancelled()
+                                    and f.exception() is None
+                                    and f.result()
+                                    for f in receipts
+                                )
                             continue
-                        check_failed = False
                         try:
                             if not logged_completion and pending.tasks:
                                 logger.info(
@@ -1445,7 +1315,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
                             )
                             # An error may leave native tasks active. Wait reaps
                             # every handle before tree locks are released.
-                            check_failed = True
                             pending.result = False
                             completed = True
                         if not completed:
@@ -1456,26 +1325,13 @@ class UcmDirectLinker(UnifiedCacheLinker):
                             # Check does not consume a task handle. Wait obtains its
                             # final status and releases it after Check reports done.
                             self.adapter.wait(pending.tasks)
-                        except BaseException as error:
+                        except BaseException:
                             logger.exception(
                                 "UCM offload failed tp_rank=%d node=%d",
                                 self._tp_rank,
                                 pending.sequence,
                             )
                             pending.result = False
-                            # check() already gated completion, so a post-check wait()
-                            # error from the store binding is a deterministic terminal
-                            # status; only check() failures or explicit unquiesced
-                            # errors leave quiescence unknown.
-                            uncertain = check_failed or isinstance(
-                                error, UnquiescedTransferError
-                            )
-                            if uncertain and pending.protect_source:
-                                if isinstance(error, UnquiescedTransferError):
-                                    pending.error = error
-                                else:
-                                    pending.error = UnquiescedTransferError(str(error))
-                                    pending.error.__cause__ = error
                         pending.tasks = []
                         pending.transfers = []
                         pending.ready_events = []
@@ -1487,54 +1343,33 @@ class UcmDirectLinker(UnifiedCacheLinker):
 
                 while in_flight and in_flight[0].result is not None:
                     pending = in_flight.popleft()
-                    settle_pc_receipt(
-                        pending.pc_keys,
-                        pending.pc_receipt,
-                        pending.result,
-                        pending.error,
-                    )
+                    notify_done(pending.observer_token, pending.result)
                     if pending.future is None:
-                        self._offload_results.put(pending.error or pending.result)
+                        self._offload_results.put(pending.result)
                     elif not pending.future.done():
-                        _complete_transfer_future(
-                            pending.future, pending.result, pending.error
-                        )
+                        pending.future.set_result(pending.result)
                     self._offload_queue.task_done()
                 if not in_flight and not layer_puts:
                     next_poll_at = 0.0
-        except BaseException as error:
-            worker_error = error
-            raise
         finally:
             while in_flight:
                 pending = in_flight.popleft()
-                settle_pc_receipt(
-                    pending.pc_keys, pending.pc_receipt, False, worker_error
-                )
+                notify_done(pending.observer_token, False)
                 if pending.future is not None and not pending.future.done():
-                    _complete_transfer_future(pending.future, False, worker_error)
+                    pending.future.set_result(False)
                 self._offload_queue.task_done()
-            with self._pc_lock:
-                remaining_receipts = [
-                    receipt
-                    for bucket in self._inflight_pc_keys.values()
-                    for receipt in bucket
-                ]
-                self._inflight_pc_keys.clear()
-            for receipt in remaining_receipts:
-                if not receipt.done():
-                    _complete_transfer_future(receipt, False, worker_error)
+            observer = getattr(self, "_offload_observer", None)
+            if observer is not None:
+                try:
+                    observer.on_worker_exit()
+                except Exception:
+                    logger.exception("UCM offload observer on_worker_exit failed")
 
     def num_completed_offloads(self) -> int:
         return self._offload_results.qsize()
 
     def pop_completed_offload(self) -> bool:
-        result = self._offload_results.get_nowait()
-        if isinstance(result, UnquiescedTransferError):
-            # Fail the scheduler before its radix cache consumes this completion
-            # and releases the source node. Wait has already consumed the handles.
-            raise result
-        return result
+        return self._offload_results.get_nowait()
 
     @staticmethod
     def _drain(queue: Queue) -> None:
@@ -1594,7 +1429,6 @@ class _SavePlan:
     settled: bool = False
     prepared: dict | None = None
     timing: _LayerwisePutTiming | None = None
-    error: UnquiescedTransferError | None = None
 
 
 class LayerwiseSaver:
@@ -1720,21 +1554,6 @@ class UcmLayerWiseLinker(UcmDirectLinker):
             for receipt in self._page_receipts.get(key, {}).values()
         }
 
-    def _collect_pc_waiters(
-        self, page_hashes: list[str]
-    ) -> tuple[set[Future[bool]], list[str]]:
-        if getattr(self, "_owned_layers", None) == ():
-            return set(), []
-        pending, remaining = super()._collect_pc_waiters(page_hashes)
-        committed: list[str] = []
-        for key in remaining:
-            receipts = self._page_receipts.get(key)
-            if receipts:
-                pending.update(receipts.values())
-            else:
-                committed.append(key)
-        return pending, committed
-
     def _enqueue_save_layer(self, index: int, layer_id: int) -> None:
         if index < 0 or layer_id not in self._save_layers:
             return
@@ -1775,13 +1594,10 @@ class UcmLayerWiseLinker(UcmDirectLinker):
         self,
         index: int,
         success: bool,
-        error: UnquiescedTransferError | None = None,
     ) -> None:
         with self._save_lock:
             plan = self.save_plans[index]
             plan.failed |= not success
-            if error is not None and plan.error is None:
-                plan.error = error
             plan.outstanding -= 1
             result = self._save_result(plan)
         if result is not None:
@@ -1790,7 +1606,7 @@ class UcmLayerWiseLinker(UcmDirectLinker):
     def _publish_save_result(self, index: int, plan: _SavePlan, result: bool) -> None:
         timing = plan.timing
         finished_at = time.perf_counter() if timing is not None else 0.0
-        _complete_transfer_future(plan.completion, result, plan.error)
+        plan.completion.set_result(result)
         if timing is not None:
             logger.info(
                 "[LayerwisePutTiming] cp_rank=%d tp_rank=%d batch=%d pages=%d "
@@ -1902,7 +1718,6 @@ class UcmLayerWiseLinker(UcmDirectLinker):
             work, tasks, success = item
             timing = self.save_plans[work.save_index].timing
             wait_at = time.perf_counter() if timing is not None else 0.0
-            wait_error: UnquiescedTransferError | None = None
             try:
                 if not logged_store_wait:
                     logger.info(
@@ -1914,18 +1729,7 @@ class UcmLayerWiseLinker(UcmDirectLinker):
                         work.layer_id,
                     )
                     logged_store_wait = True
-                if getattr(self, "_protect_pc_write_sources", False):
-                    self.adapter.wait_until_quiescent(tasks)
-                else:
-                    self.adapter.wait(tasks)
-            except UnquiescedTransferError as error:
-                logger.exception(
-                    "UCM layerwise PUT wait unquiesced batch=%d layer=%d",
-                    work.save_index,
-                    work.layer_id,
-                )
-                success = False
-                wait_error = error
+                self.adapter.wait(tasks)
             except Exception:
                 logger.exception(
                     "UCM layerwise PUT wait failed batch=%d layer=%d",
@@ -1935,7 +1739,7 @@ class UcmLayerWiseLinker(UcmDirectLinker):
                 success = False
             if timing is not None:
                 timing.store_wait_s += time.perf_counter() - wait_at
-            self._finish_save_layer(work.save_index, success, error=wait_error)
+            self._finish_save_layer(work.save_index, success)
             self.put_wait_queue.task_done()
             del item, work, tasks
         self.put_wait_queue.task_done()

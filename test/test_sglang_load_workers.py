@@ -21,8 +21,6 @@ class LoadWorkerTest(unittest.TestCase):
         supports_prerequisite=False,
         handle=42,
         prefetch=False,
-        protect_prefetch_targets=False,
-        unquiesced_wait=True,
         cancelled=False,
         owned_layers=None,
     ):
@@ -37,8 +35,6 @@ class LoadWorkerTest(unittest.TestCase):
         )
         obj._tp_rank = 0
         obj._dp_rank = obj._attn_dp_rank = 0
-        if protect_prefetch_targets:
-            obj.configure_pd_role(is_prefill=False)
         obj._requires_load_finish = True
         obj._load_queue = queue.Queue()
         obj._load_results = {
@@ -58,12 +54,8 @@ class LoadWorkerTest(unittest.TestCase):
             layer,
             prerequisite_handle=0,
             *,
-            require_quiescence=False,
             on_submit_error=None,
         ):
-            if prefetch:
-                events.append(("submit_quiescence", require_quiescence))
-            self.assertEqual(require_quiescence, prefetch and protect_prefetch_targets)
             self.assertIn(("indices_ready", None), events)
             if forward_event:
                 if supports_prerequisite and handle:
@@ -97,22 +89,12 @@ class LoadWorkerTest(unittest.TestCase):
                 if layer == fail_wait:
                     raise RuntimeError("wait failed")
 
-        def wait_until_quiescent(tasks):
-            events.append(("strict_wait", len(tasks)))
-            try:
-                wait(tasks)
-            except RuntimeError as error:
-                if unquiesced_wait:
-                    raise linker_module.UnquiescedTransferError(str(error)) from error
-                raise
-
         obj.adapter = types.SimpleNamespace(
             supports_transfer_prerequisite=supports_prerequisite,
             prepare_load=lambda transfers: transfers,
             submit_prepared_load_layer=submit,
             check=check,
             wait=wait,
-            wait_until_quiescent=wait_until_quiescent,
         )
         ready_events = [
             types.SimpleNamespace(
@@ -164,46 +146,6 @@ class LoadWorkerTest(unittest.TestCase):
                 events = self.run_worker(prefetch=True, **failure)
                 self.assertEqual(events[-1], ("result", False))
                 self.assertFalse(any(e[0] in ("complete", "fail") for e in events))
-
-    def test_pd_prefetch_preserves_unquiesced_error_during_drain(self):
-        for fail_submit, layer_count in ((None, 4), (2, 2)):
-            with self.subTest(fail_submit=fail_submit):
-                events = self.run_worker(
-                    prefetch=True,
-                    protect_prefetch_targets=True,
-                    fail_wait=1,
-                    fail_submit=fail_submit,
-                )
-                self.assertIn(("submit_quiescence", True), events)
-                self.assertNotIn(("submit_quiescence", False), events)
-                self.assertEqual(events.count(("strict_wait", 1)), layer_count)
-                label, error = events[-1]
-                self.assertEqual(label, "error")
-                self.assertIsInstance(error, linker_module.UnquiescedTransferError)
-
-    def test_pd_prefetch_deterministic_wait_error_returns_false(self):
-        for fail_submit, layer_count in ((None, 4), (2, 2)):
-            with self.subTest(fail_submit=fail_submit):
-                events = self.run_worker(
-                    prefetch=True,
-                    protect_prefetch_targets=True,
-                    fail_wait=1,
-                    fail_submit=fail_submit,
-                    unquiesced_wait=False,
-                )
-                self.assertEqual(events.count(("strict_wait", 1)), layer_count)
-                self.assertEqual(events[-1], ("result", False))
-
-    def test_unprotected_prefetch_uses_regular_wait(self):
-        events = self.run_worker(
-            prefetch=True,
-            protect_prefetch_targets=False,
-            fail_wait=1,
-        )
-        self.assertIn(("submit_quiescence", False), events)
-        self.assertNotIn(("submit_quiescence", True), events)
-        self.assertEqual(events.count(("strict_wait", 1)), 0)
-        self.assertEqual(events[-1], ("result", False))
 
     def test_cancelled_prefetch_never_touches_device(self):
         events = self.run_worker(prefetch=True, cancelled=True)

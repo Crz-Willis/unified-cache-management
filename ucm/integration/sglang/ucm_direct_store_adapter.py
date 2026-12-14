@@ -22,10 +22,6 @@ from ucm.store.ucmstore_v1 import Task, UcmKVStoreBaseV1
 logger = logging.getLogger(__name__)
 
 
-class UnquiescedTransferError(RuntimeError):
-    """A native I/O failure left device access unconfirmed."""
-
-
 @dataclass(frozen=True)
 class UcmPoolMetadata:
     name: str
@@ -923,7 +919,6 @@ class UcmDirectStoreAdapter:
         is_offload: bool,
         logical_layer: int | None = None,
         prerequisite_handle: int = 0,
-        require_quiescence: bool = False,
         on_submit_error: Callable[[Exception], None] | None = None,
     ) -> list[_StoreTask]:
         tasks: list[_StoreTask] = []
@@ -976,12 +971,7 @@ class UcmDirectStoreAdapter:
                 # started. Reap those handles before their device buffers can
                 # be reused by the caller.
                 try:
-                    if require_quiescence:
-                        self.wait_until_quiescent(tasks)
-                    else:
-                        self.wait(tasks)
-                except UnquiescedTransferError:
-                    raise
+                    self.wait(tasks)
                 except Exception:
                     logger.exception(
                         "UCM partially submitted transfer failed while draining"
@@ -1005,7 +995,6 @@ class UcmDirectStoreAdapter:
         logical_layer: int,
         prerequisite_handle: int = 0,
         *,
-        require_quiescence: bool = False,
         on_submit_error: Callable[[Exception], None] | None = None,
     ) -> list[_StoreTask]:
         return self._submit_prepared(
@@ -1013,7 +1002,6 @@ class UcmDirectStoreAdapter:
             is_offload=False,
             logical_layer=logical_layer,
             prerequisite_handle=prerequisite_handle,
-            require_quiescence=require_quiescence,
             on_submit_error=on_submit_error,
         )
 
@@ -1021,67 +1009,12 @@ class UcmDirectStoreAdapter:
         self,
         transfers: list[UcmLayerTransfer],
         prerequisite_handle: int = 0,
-        *,
-        require_quiescence: bool = False,
     ) -> list[_StoreTask]:
         return self._submit_prepared(
             self._prepare_transfers(transfers, is_offload=True),
             is_offload=True,
             prerequisite_handle=prerequisite_handle,
-            require_quiescence=require_quiescence,
         )
-
-    def wait_until_quiescent(
-        self, tasks: list[_StoreTask], *, timeout_s: float = 30.0
-    ) -> None:
-        """Consume every task once, raising UnquiescedTransferError only when state is unknown."""
-        deadline = time.monotonic() + max(0.0, timeout_s)
-        unquiesced_error: Exception | None = None
-        deterministic_error: Exception | None = None
-        for task in tasks:
-            timed_out = False
-            check_failed = False
-            sleep_s = 0.001
-            try:
-                while not self.check(task):
-                    if time.monotonic() >= deadline:
-                        timed_out = True
-                        if unquiesced_error is None:
-                            unquiesced_error = TimeoutError(
-                                "UCM I/O quiescence wait timed out"
-                            )
-                        break
-                    time.sleep(sleep_s)
-                    sleep_s = min(sleep_s * 2, 0.01)
-            except Exception:
-                # Wait still owns the handle and can confirm completion.
-                check_failed = True
-                logger.exception("UCM Check failed before draining a transfer")
-            if timed_out:
-                continue
-            try:
-                self.wait([task])
-            except (
-                Exception
-            ) as error:  # noqa: BLE001 - finish draining remaining handles
-                if check_failed or isinstance(error, UnquiescedTransferError):
-                    if unquiesced_error is None:
-                        unquiesced_error = error
-                elif deterministic_error is None:
-                    deterministic_error = error
-        if unquiesced_error is not None:
-            if deterministic_error is not None:
-                logger.error(
-                    "UCM drain also hit deterministic error while unquiesced: %s",
-                    deterministic_error,
-                )
-            if isinstance(unquiesced_error, UnquiescedTransferError):
-                raise unquiesced_error
-            raise UnquiescedTransferError(
-                "UCM I/O quiescence is unknown"
-            ) from unquiesced_error
-        if deterministic_error is not None:
-            raise deterministic_error
 
     def wait(self, tasks: list[_StoreTask]) -> None:
         # Wait consumes task handles; do not Check them again after this call.

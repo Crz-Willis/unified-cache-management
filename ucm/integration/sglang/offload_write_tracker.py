@@ -128,11 +128,11 @@ class OffloadWriteTracker:
             executor.shutdown(wait=True)
         self._fail_remaining()
 
-    def offload_async(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
-        """Asynchronously offload transfers on a dedicated worker without touching PC FIFO."""
-        linker = self._linker
-        if self._closed or getattr(linker, "_closed", False):
+    def submit_offload(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
+        """Submit a detached offload on a dedicated worker without touching PC FIFO."""
+        if self._closed:
             return None
+        linker = self._linker
         if getattr(linker, "_owned_layers", None) == ():
             future: Future[bool] = Future()
             future.set_result(True)

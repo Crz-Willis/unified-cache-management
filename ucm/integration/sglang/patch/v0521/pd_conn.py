@@ -561,7 +561,7 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
                 tail_key = f"pd_tmp_{room}_tail"
                 start = int(kv_indices[-1]) * page
                 slots = torch.arange(start, start + page, device=mgr.kv_args.device)
-                tail = mgr.write_tracker.offload_async(
+                tail = mgr.write_tracker.submit_offload(
                     [PoolTransfer(PoolName.KV, device_indices=slots, keys=[tail_key])]
                 )
                 if tail is None:

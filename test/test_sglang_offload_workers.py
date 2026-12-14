@@ -286,13 +286,13 @@ class OffloadWriteTrackerTest(unittest.TestCase):
         self.assertIs(wait_c.result(timeout=2), False)
         linker.close()
 
-    def test_offload_async_isolates_fifo_handles_failure_and_cancel(self):
+    def test_submit_offload_isolates_fifo_handles_failure_and_cancel(self):
         linker, results, submitted, waited, _ = self._make_linker()
         tracker = tracker_module.OffloadWriteTracker(linker).attach()
         self.addCleanup(linker.close)
 
-        # Successful async offload does not enter PC offload results queue.
-        ok_future = tracker.offload_async(
+        # Successful detached offload does not enter PC offload results queue.
+        ok_future = tracker.submit_offload(
             [linker_module.PoolTransfer(linker_module.PoolName.KV, keys=["tail1"])]
         )
         self.assertIs(ok_future.result(timeout=2), True)
@@ -303,7 +303,7 @@ class OffloadWriteTrackerTest(unittest.TestCase):
         # Wait failure settles to False without raising.
         linker.wait_fail.add("tail_err")
         with self.assertLogs(tracker_module.logger, level="ERROR"):
-            err_future = tracker.offload_async(
+            err_future = tracker.submit_offload(
                 [
                     linker_module.PoolTransfer(
                         linker_module.PoolName.KV, keys=["tail_err"]
@@ -312,12 +312,12 @@ class OffloadWriteTrackerTest(unittest.TestCase):
             )
             self.assertIs(err_future.result(timeout=2), False)
 
-        # Queued async offload can be cancelled before it starts running.
+        # Queued detached offload can be cancelled before it starts running.
         linker.submit_gate = threading.Event()
-        first = tracker.offload_async(
+        first = tracker.submit_offload(
             [linker_module.PoolTransfer(linker_module.PoolName.KV, keys=["block"])]
         )
-        second = tracker.offload_async(
+        second = tracker.submit_offload(
             [linker_module.PoolTransfer(linker_module.PoolName.KV, keys=["skip"])]
         )
         self.assertTrue(second.cancel())

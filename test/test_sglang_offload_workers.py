@@ -8,7 +8,14 @@ import types
 import unittest
 from concurrent.futures import Future
 
-from common.sglang_utils import linker_module
+from common.sglang_utils import linker_module, load_source
+
+tracker_module = load_source(
+    "ucm/integration/sglang/offload_write_tracker.py",
+    Future=Future,
+    PoolName=linker_module.PoolName,
+    PoolTransfer=linker_module.PoolTransfer,
+)
 
 linker_module.deque = collections.deque
 linker_module.Empty = queue.Empty
@@ -218,6 +225,55 @@ class OffloadWorkerTest(unittest.TestCase):
         self.enqueue("B")
         self.assertTrue(self.submitted["B"].wait(2))
         # Cleanup completes the tasks, calls reset/close and checks both joins.
+
+    def test_offload_write_tracker_waits_for_inflight_concurrent_and_committed_keys(
+        self,
+    ):
+        looked_up = []
+        self.obj._expand = lambda transfers: transfers
+        self.obj.adapter.lookup = lambda probes, keys: (
+            looked_up.append(list(keys)) or ([0] if "missing" in keys else [len(keys)])
+        )
+        tracker = tracker_module.OffloadWriteTracker(self.obj)
+        self.obj.set_offload_observer(tracker)
+
+        self.assertIs(tracker.wait_keys(["present"]).result(timeout=2), True)
+        self.assertIs(tracker.wait_keys(["missing"]).result(timeout=2), False)
+        self.assertEqual(looked_up[-2:], [["present"], ["missing"]])
+
+        tok1 = tracker.on_enqueue(
+            [linker_module.PoolTransfer(linker_module.PoolName.KV, keys=["A"])]
+        )
+        tok2 = tracker.on_enqueue(
+            [linker_module.PoolTransfer(linker_module.PoolName.KV, keys=["A"])]
+        )
+        wait_ok = tracker.wait_keys(["present", "A"])
+        wait_miss = tracker.wait_keys(["missing", "A"])
+        self.assertFalse(wait_ok.done())
+        self.assertFalse(wait_miss.done())
+
+        index_event = types.SimpleNamespace(synchronize=lambda: None)
+        self.obj._offload_queue.put(
+            linker_module._OffloadWork(["A"], [index_event], observer_token=tok1)
+        )
+        self.obj._offload_queue.put(
+            linker_module._OffloadWork(["B"], [index_event], observer_token=tok2)
+        )
+        self.complete["A"].set()
+        self.assertIs(self.obj._offload_results.get(timeout=2), True)
+        self.assertFalse(wait_ok.done())
+        self.complete["B"].set()
+        self.assertIs(self.obj._offload_results.get(timeout=2), True)
+        self.assertIs(wait_ok.result(timeout=2), True)
+        self.assertIs(wait_miss.result(timeout=2), False)
+
+        tok3 = tracker.on_enqueue(
+            [linker_module.PoolTransfer(linker_module.PoolName.KV, keys=["C"])]
+        )
+        self.assertIsNotNone(tok3)
+        wait_exit = tracker.wait_keys(["C"])
+        tracker.on_worker_exit()
+        self.assertIs(wait_exit.result(timeout=2), False)
 
 
 if __name__ == "__main__":

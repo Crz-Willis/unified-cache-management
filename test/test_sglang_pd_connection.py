@@ -11,6 +11,14 @@ from common.sglang_utils import linker_module, load_source
 poll = SimpleNamespace(
     Failed=0, Bootstrapping=1, WaitingForInput=2, Transferring=3, Success=4
 )
+pool_name = SimpleNamespace(KV="kv")
+pool_transfer = lambda name, **kwargs: SimpleNamespace(name=name, **kwargs)
+tracker_module = load_source(
+    "ucm/integration/sglang/offload_write_tracker.py",
+    Future=Future,
+    PoolName=pool_name,
+    PoolTransfer=pool_transfer,
+)
 pd = load_source(
     "ucm/integration/sglang/patch/v0521/pd_conn.py",
     ctypes=ctypes,
@@ -26,8 +34,9 @@ pd = load_source(
     CommonKVSender=object,
     DisaggregationMode=SimpleNamespace(PREFILL="prefill", DECODE="decode"),
     KVTransferDestination=SimpleNamespace(DEVICE="device"),
-    PoolName=SimpleNamespace(KV="kv"),
-    PoolTransfer=lambda name, **kwargs: SimpleNamespace(name=name, **kwargs),
+    PoolName=pool_name,
+    PoolTransfer=pool_transfer,
+    OffloadWriteTracker=tracker_module.OffloadWriteTracker,
 )
 
 
@@ -116,44 +125,6 @@ class UcmPDTest(unittest.TestCase):
         tail.set_result(False)
         self.assertEqual(mgr.poll_prefill(room, state), poll.Failed)
         self.assertEqual(mgr.check_status(room), poll.Failed)
-
-    def test_pd_write_tracker_waits_for_concurrent_writers_and_committed_miss(self):
-        looked_up = []
-
-        class _StubAdapter:
-            def lookup(self, probes, keys):
-                looked_up.append(list(keys))
-                return [0] if "missing" in keys else [len(keys)]
-
-        linker = SimpleNamespace(
-            _expand=lambda transfers: transfers,
-            _page_transfers=lambda transfers, for_io=False: transfers,
-            adapter=_StubAdapter(),
-        )
-        tracker = pd._PdWriteTracker(linker)
-        tok1 = tracker.on_enqueue([pd.PoolTransfer(pd.PoolName.KV, keys=["A"])])
-        tok2 = tracker.on_enqueue([pd.PoolTransfer(pd.PoolName.KV, keys=["A"])])
-
-        miss_wait = tracker.wait_pc_keys(["missing", "A"])
-        self.assertEqual(looked_up[-1], ["missing"])
-        self.assertFalse(miss_wait.done())
-
-        tracker.on_done(tok1, True)
-        self.assertFalse(miss_wait.done())
-        tracker.on_done(tok2, True)
-        self.assertTrue(miss_wait.done())
-        self.assertFalse(miss_wait.result())
-
-        hit_wait = tracker.wait_pc_keys(["present"])
-        self.assertTrue(hit_wait.done())
-        self.assertTrue(hit_wait.result())
-
-        tok3 = tracker.on_enqueue([pd.PoolTransfer(pd.PoolName.KV, keys=["B"])])
-        exit_wait = tracker.wait_pc_keys(["B"])
-        self.assertIsNotNone(tok3)
-        tracker.on_worker_exit()
-        self.assertTrue(exit_wait.done())
-        self.assertFalse(exit_wait.result())
 
     def test_short_asu_wait_timeout_logs_warning(self):
         observers = []
@@ -306,9 +277,9 @@ class UcmPDTest(unittest.TestCase):
         linker.adapter = SimpleNamespace(
             lookup=lambda probes, keys: lookup_calls.append(list(keys)) or [len(keys)]
         )
-        tracker = pd._PdWriteTracker(linker)
+        tracker = tracker_module.OffloadWriteTracker(linker)
 
-        wait_future = tracker.wait_pc_keys(["k0"])
+        wait_future = tracker.wait_keys(["k0"])
         self.assertFalse(wait_future.done())
         self.assertEqual(lookup_calls, [])
         receipt.set_result(True)
@@ -317,7 +288,7 @@ class UcmPDTest(unittest.TestCase):
 
         # Empty-shard CP ranks resolve immediately without invoking lookup.
         linker._owned_layers = ()
-        empty_future = tracker.wait_pc_keys(["missing"])
+        empty_future = tracker.wait_keys(["missing"])
         self.assertTrue(empty_future.done())
         self.assertTrue(empty_future.result())
         self.assertEqual(lookup_calls, [])

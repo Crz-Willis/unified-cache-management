@@ -187,6 +187,9 @@ class DecodeIntegrationTest(unittest.TestCase):
         class PreallocQueue(PreallocMixin):
             _allocatable_token_budgets = Mock(return_value=12)
 
+            def _init_kv_manager(self):
+                return self.kv_manager
+
             def _pre_alloc_fill_len(self, req):
                 return 12
 
@@ -207,6 +210,17 @@ class DecodeIntegrationTest(unittest.TestCase):
             process_decode_queue = Mock()
 
         self.status = SimpleNamespace(PENDING="pending", READY="ready", FAILED="failed")
+        self.disagg_mode = SimpleNamespace(DECODE="decode", PREFILL="prefill")
+        self.memory_cfg = SimpleNamespace(
+            enable_unified_cache_external_linker=True,
+            disable_radix_cache=False,
+            enable_hierarchical_cache=False,
+        )
+        self.disagg_cfg = SimpleNamespace(
+            disaggregation_mode=self.disagg_mode.DECODE,
+            disaggregation_decode_enable_radix_cache=True,
+            disaggregation_decode_retraction_backup="none",
+        )
         module = load_source(
             "ucm/integration/sglang/patch/v0521/decode_linker_prefetch_patch.py",
             ContextVar=ContextVar,
@@ -225,19 +239,30 @@ class DecodeIntegrationTest(unittest.TestCase):
             DecodePrefixMatch=SimpleNamespace,
             HiCacheRestoreResult=self.status,
         )
+        disagg_utils = ModuleType("sglang.srt.disaggregation.utils")
+        disagg_utils.DisaggregationMode = self.disagg_mode
+        runtime_context = ModuleType("sglang.srt.runtime_context")
+        runtime_context.get_memory = lambda: self.memory_cfg
+        runtime_context.get_disagg = lambda: self.disagg_cfg
         with patch.dict(
             sys.modules,
             {
                 disagg.__name__: disagg,
-                module.__package__ + ".pd_conn": SimpleNamespace(UcmKVManager=object),
+                disagg_utils.__name__: disagg_utils,
+                runtime_context.__name__: runtime_context,
             },
         ):
             module.apply()
+        self.SchedulerMixin = SchedulerMixin
         self.prealloc = PreallocQueue()
         self.transfer = TransferMixin()
         self.wrapper = Mock(_ucm_prefetches={})
         self.cache = Mock(linker=self.wrapper)
-        self.scheduler = SimpleNamespace(enable_decode_linker_prefetch=True)
+        self.scheduler = SimpleNamespace(
+            enable_decode_linker_prefetch=True,
+            enable_decode_hicache=True,
+            enable_hisparse=False,
+        )
         for queue in (self.prealloc, self.transfer):
             queue.tree_cache = self.cache
             queue.scheduler = self.scheduler
@@ -295,6 +320,50 @@ class DecodeIntegrationTest(unittest.TestCase):
         self.prealloc._build_decode_prefix_match(None, None)
         self.wrapper.prefetch.assert_not_called()
 
+    def test_init_kv_manager_enables_decode_prefetch_for_non_ucm_backend(self):
+        mooncake_mgr = SimpleNamespace(name="mooncake")
+        self.prealloc.kv_manager = mooncake_mgr
+        self.wrapper.cache_linker = SimpleNamespace(decode_prefetch=True)
+        self.scheduler.enable_decode_linker_prefetch = False
+        self.scheduler.enable_decode_hicache = False
+        self.assertIs(self.prealloc._init_kv_manager(), mooncake_mgr)
+        self.assertTrue(self.scheduler.enable_decode_linker_prefetch)
+        self.assertTrue(self.scheduler.enable_decode_hicache)
+
+        self.wrapper.cache_linker.decode_prefetch = False
+        self.assertIs(self.prealloc._init_kv_manager(), mooncake_mgr)
+        self.assertFalse(self.scheduler.enable_decode_linker_prefetch)
+        self.assertFalse(self.scheduler.enable_decode_hicache)
+
+    def test_init_kv_manager_rejects_incompatible_decode_cache_for_non_ucm_backend(
+        self,
+    ):
+        self.prealloc.kv_manager = SimpleNamespace(name="mooncake")
+        self.wrapper.cache_linker = SimpleNamespace(decode_prefetch=True)
+        self.memory_cfg.enable_hierarchical_cache = True
+        with self.assertRaisesRegex(ValueError, "device radix cache"):
+            self.prealloc._init_kv_manager()
+        self.memory_cfg.enable_hierarchical_cache = False
+        self.disagg_cfg.disaggregation_decode_enable_radix_cache = False
+        with self.assertRaisesRegex(ValueError, "device radix cache"):
+            self.prealloc._init_kv_manager()
+
+    def test_process_decode_queue_handles_orphans_and_events_for_non_ucm_backend(self):
+        live_req = SimpleNamespace(cache_request_handle="live")
+        self.prealloc.kv_manager = SimpleNamespace(name="mooncake")
+        self.prealloc.queue = [SimpleNamespace(req=live_req)]
+        self.prealloc.transfer_queue = SimpleNamespace(queue=[])
+        self.wrapper._ucm_prefetches = {"live": object(), "orphan": object()}
+        self.scheduler.disagg_decode_prealloc_queue = self.prealloc
+
+        self.SchedulerMixin.process_decode_queue(self.scheduler)
+        self.wrapper.cancel_prefetch.assert_called_once_with("orphan")
+
+        self.scheduler.enable_decode_linker_prefetch = False
+        self.cache.check_hicache_events.reset_mock()
+        self.SchedulerMixin.process_decode_queue(self.scheduler)
+        self.cache.check_hicache_events.assert_called_once()
+
 
 class FlushCacheGuardTest(unittest.TestCase):
     def setUp(self):
@@ -343,15 +412,27 @@ class FlushCacheGuardTest(unittest.TestCase):
             maybe_cache_unfinished_req=Mock()
         )
         disagg_utils = ModuleType("sglang.srt.disaggregation.utils")
-        disagg_utils.DisaggregationMode = SimpleNamespace(DECODE="decode")
+        disagg_utils.DisaggregationMode = SimpleNamespace(
+            DECODE="decode", PREFILL="prefill"
+        )
+        self.disagg_cfg = SimpleNamespace(
+            disaggregation_mode=disagg_utils.DisaggregationMode.DECODE
+        )
+        runtime_context = ModuleType("sglang.srt.runtime_context")
+        runtime_context.get_disagg = lambda: self.disagg_cfg
         managers = ModuleType("sglang.srt.managers")
         managers.scheduler = SimpleNamespace(Scheduler=Scheduler)
+
+        class FakeUcmKVReceiver:
+            pass
+
         with patch.dict(
             sys.modules,
             {
                 "torch": fake_torch,
                 disagg.__name__: disagg,
                 disagg_utils.__name__: disagg_utils,
+                runtime_context.__name__: runtime_context,
                 managers.__name__: managers,
                 "sglang.srt.mem_cache.unified_cache.unified_cache_linker": SimpleNamespace(
                     UnifiedCacheLinkerWrapper=Wrapper
@@ -360,10 +441,12 @@ class FlushCacheGuardTest(unittest.TestCase):
                     UnifiedRadixCache=RadixCache
                 ),
                 self.patch_module.__package__
-                + ".pd_conn": SimpleNamespace(UcmKVReceiver=object),
+                + ".pd_conn": SimpleNamespace(UcmKVReceiver=FakeUcmKVReceiver),
             },
         ):
             self.patch_module.apply()
+        self.Wrapper = Wrapper
+        self.PreallocQueue = PreallocQueue
         self.Scheduler = Scheduler
 
     def _make_cache(
@@ -429,6 +512,63 @@ class FlushCacheGuardTest(unittest.TestCase):
         self.assertTrue(sched.flush_cache())
         cache._all_reduce_attn_groups.assert_not_called()
         cache.reset.assert_called_once()
+
+    def test_flush_rejects_active_prefetch_without_ucm_pd_manager(self):
+        wrapper = SimpleNamespace(_ucm_prefetches={"attempt": "state"})
+        cache = Mock(_ucm_pd_manager=None, linker=wrapper)
+        sched = self.Scheduler(cache)
+        self.assertFalse(sched.is_fully_idle())
+        with self.assertLogs(self.patch_module.logger, level="WARNING"):
+            self.assertFalse(sched.flush_cache())
+        cache.reset.assert_not_called()
+
+    def test_linker_match_skips_in_decode_mode_without_ucm_pd_manager(self):
+        wrapper = SimpleNamespace(cache=SimpleNamespace(_ucm_pd_manager=None))
+        result = object()
+        original_match = self.Wrapper.match.__wrapped__
+        original_match.reset_mock()
+
+        self.disagg_cfg.disaggregation_mode = "decode"
+        self.assertIs(self.Wrapper.match(wrapper, "k", "r", result), result)
+        original_match.assert_not_called()
+
+        self.disagg_cfg.disaggregation_mode = "prefill"
+        self.Wrapper.match(wrapper, "k", "r", result)
+        original_match.assert_called_once_with(wrapper, "k", "r", result)
+
+    def test_send_kv_metadata_marks_prompt_stored_for_non_ucm_receiver(self):
+        queue = self.PreallocQueue()
+        queue.tree_cache = SimpleNamespace(linker=SimpleNamespace(_ucm_prefetches={}))
+        req = SimpleNamespace()
+        decode_req = SimpleNamespace(
+            kv_receiver=SimpleNamespace(name="mooncake"),
+            is_rebootstrap=False,
+            req=req,
+        )
+        queue._send_kv_metadata(decode_req)
+        self.assertTrue(getattr(req, "_ucm_pd_stores_prompt", False))
+
+        rebootstrap_req = SimpleNamespace()
+        queue._send_kv_metadata(
+            SimpleNamespace(
+                kv_receiver=SimpleNamespace(name="mooncake"),
+                is_rebootstrap=True,
+                req=rebootstrap_req,
+            )
+        )
+        self.assertFalse(getattr(rebootstrap_req, "_ucm_pd_stores_prompt", False))
+
+        no_linker_queue = self.PreallocQueue()
+        no_linker_queue.tree_cache = SimpleNamespace(linker=None)
+        plain_req = SimpleNamespace()
+        no_linker_queue._send_kv_metadata(
+            SimpleNamespace(
+                kv_receiver=SimpleNamespace(name="mooncake"),
+                is_rebootstrap=False,
+                req=plain_req,
+            )
+        )
+        self.assertFalse(getattr(plain_req, "_ucm_pd_stores_prompt", False))
 
 
 if __name__ == "__main__":

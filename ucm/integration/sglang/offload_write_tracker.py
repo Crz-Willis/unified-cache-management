@@ -145,6 +145,10 @@ class OffloadWriteTracker:
         if self._closed:
             return None
         linker = self._linker
+        if getattr(linker, "_owned_layers", None) == ():
+            future: Future[bool] = Future()
+            future.set_result(True)
+            return future
         expanded = linker._expand(transfers, allow_partial=True)
         if not expanded:
             return None
@@ -188,18 +192,41 @@ class OffloadWriteTracker:
         future.add_done_callback(cleanup)
         return future
 
+    def _layerwise_receipts(self, key: str) -> list[Future[bool]]:
+        get_layerwise = getattr(self._linker, "get_layerwise_receipts", None)
+        if callable(get_layerwise):
+            return list(get_layerwise([key]))
+        page_receipts = getattr(self._linker, "_page_receipts", None)
+        if not isinstance(page_receipts, dict):
+            return []
+        receipts: list[Future[bool]] = []
+        for entry in page_receipts.values():
+            if isinstance(entry, tuple) and len(entry) == 2 and entry[0] == key:
+                receipts.append(entry[1])
+        return receipts
+
     def wait_keys(self, page_hashes: list[str]) -> Future[bool]:
         """Wait for in-flight writes and verify keys that have no local receipt."""
         result: Future[bool] = Future()
+        if getattr(self._linker, "_owned_layers", None) == ():
+            result.set_result(True)
+            return result
         pending: set[Future[bool]] = set()
-        committed: list[str] = []
+        remaining: list[str] = []
         with self._lock:
             for key in page_hashes:
                 receipts = self._inflight_keys.get(key)
                 if receipts:
                     pending.update(receipts)
                 else:
-                    committed.append(key)
+                    remaining.append(key)
+        committed: list[str] = []
+        for key in remaining:
+            lw_receipts = self._layerwise_receipts(key)
+            if lw_receipts:
+                pending.update(lw_receipts)
+            else:
+                committed.append(key)
         committed_ok = True
         if committed:
             transfers = self._linker._expand(

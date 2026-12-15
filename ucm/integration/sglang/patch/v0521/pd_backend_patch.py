@@ -87,6 +87,10 @@ def apply():
                 manager = original(queue)
             finally:
                 constructing_queue.reset(token)
+            if is_decode:
+                enabled = manager.linker.decode_prefetch
+                queue.scheduler.enable_decode_linker_prefetch = enabled
+                queue.scheduler.enable_decode_hicache = enabled
             return manager
 
         return init_kv_manager

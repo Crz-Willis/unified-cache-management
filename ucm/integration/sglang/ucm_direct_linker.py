@@ -149,6 +149,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._metrics_enabled = False
         self.forward_stream = forward_stream
         self.page_size = params.page_size
+        self.decode_prefetch = (extra_config or {}).get("decode_prefetch", True)
+        if not isinstance(self.decode_prefetch, bool):
+            raise TypeError("UCM linker decode_prefetch must be a boolean")
         self._kv_allocator = params.token_to_kv_pool_allocator
         kvcache = self._kv_allocator.get_kvcache()
         self._kv_cache = kvcache

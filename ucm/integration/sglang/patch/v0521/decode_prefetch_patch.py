@@ -52,6 +52,7 @@ def apply():
         UnifiedCacheLinkerWrapper,
     )
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+    from sglang.srt.runtime_context import get_disagg
 
     from .pd_conn import UcmKVReceiver
 
@@ -68,7 +69,7 @@ def apply():
         if (
             manager is not None
             and manager.disaggregation_mode == DisaggregationMode.DECODE
-        ):
+        ) or get_disagg().disaggregation_mode == DisaggregationMode.DECODE:
             return result
         return original_match(wrapper, key, req, result)
 
@@ -114,10 +115,11 @@ def apply():
 
     @wraps(original_metadata)
     def send_kv_metadata(queue, decode_req, *args, **kwargs):
+        wrapper = getattr(getattr(queue, "tree_cache", None), "linker", None)
         if (
             isinstance(decode_req.kv_receiver, UcmKVReceiver)
-            and not decode_req.is_rebootstrap
-        ):
+            or (wrapper is not None and hasattr(wrapper, "_ucm_prefetches"))
+        ) and not decode_req.is_rebootstrap:
             decode_req.req._ucm_pd_stores_prompt = True
         return original_metadata(queue, decode_req, *args, **kwargs)
 

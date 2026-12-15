@@ -6,8 +6,8 @@ from functools import wraps
 
 def apply():
     from sglang.srt.disaggregation import decode, decode_hicache_mixin
-
-    from .pd_conn import UcmKVManager
+    from sglang.srt.disaggregation.utils import DisaggregationMode
+    from sglang.srt.runtime_context import get_disagg, get_memory
 
     prealloc_mixin = decode_hicache_mixin.DecodeHiCachePreallocMixin
     transfer_mixin = decode_hicache_mixin.DecodeHiCacheTransferMixin
@@ -26,11 +26,41 @@ def apply():
     original_admission = prealloc_queue._required_admission_tokens
     original_pre_alloc = prealloc_queue._pre_alloc
     original_required = prealloc_queue._required_alloc_tokens
+    original_init = getattr(prealloc_queue, "_init_kv_manager", None)
     original_process = decode_scheduler_mixin.process_decode_queue
     allocation_prefix = ContextVar("ucm_decode_allocation_prefix", default=None)
 
     def enabled(queue):
         return getattr(queue.scheduler, "enable_decode_linker_prefetch", False)
+
+    def wrap_init(original):
+        @wraps(original)
+        def init_kv_manager(queue):
+            manager = original(queue)
+            memory, disagg = get_memory(), get_disagg()
+            if (
+                disagg.disaggregation_mode != DisaggregationMode.DECODE
+                or not memory.enable_unified_cache_external_linker
+            ):
+                return manager
+            wrapper = getattr(getattr(queue, "tree_cache", None), "linker", None)
+            cache_linker = getattr(wrapper, "cache_linker", None)
+            if cache_linker is None or not hasattr(cache_linker, "decode_prefetch"):
+                return manager
+            prefetch_enabled = bool(cache_linker.decode_prefetch)
+            if prefetch_enabled and (
+                memory.disable_radix_cache
+                or not disagg.disaggregation_decode_enable_radix_cache
+                or memory.enable_hierarchical_cache
+                or disagg.disaggregation_decode_retraction_backup == "host_pool"
+                or getattr(queue.scheduler, "enable_hisparse", False)
+            ):
+                raise ValueError("UCM decode prefetch requires the device radix cache")
+            queue.scheduler.enable_decode_linker_prefetch = prefetch_enabled
+            queue.scheduler.enable_decode_hicache = prefetch_enabled
+            return manager
+
+        return init_kv_manager
 
     @wraps(original_build)
     def build_decode_prefix_match(queue, req, result):
@@ -159,14 +189,14 @@ def apply():
     @wraps(original_process)
     def process_decode_queue(scheduler):
         queue = scheduler.disagg_decode_prealloc_queue
-        if not isinstance(queue.kv_manager, UcmKVManager):
+        wrapper = getattr(getattr(queue, "tree_cache", None), "linker", None)
+        if wrapper is None or not hasattr(wrapper, "_ucm_prefetches"):
             return original_process(scheduler)
         if not enabled(queue):
             # Keep draining regular PC offloads with historical prefetch off.
             queue.tree_cache.check_hicache_events()
             return original_process(scheduler)
         result = original_process(scheduler)
-        wrapper = queue.tree_cache.linker
         if wrapper._ucm_prefetches:
             # A failed bootstrap can be removed before creating a transfer
             # entry, so it never reaches the native transfer cleanup hook.
@@ -188,4 +218,6 @@ def apply():
     prealloc_queue._required_admission_tokens = required_admission_tokens
     prealloc_queue._required_alloc_tokens = required_alloc_tokens
     prealloc_queue._pre_alloc = pre_alloc
+    if original_init is not None:
+        prealloc_queue._init_kv_manager = wrap_init(original_init)
     decode_scheduler_mixin.process_decode_queue = process_decode_queue

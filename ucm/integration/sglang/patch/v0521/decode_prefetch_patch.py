@@ -69,7 +69,10 @@ def apply():
         if (
             manager is not None
             and manager.disaggregation_mode == DisaggregationMode.DECODE
-        ) or get_disagg().disaggregation_mode == DisaggregationMode.DECODE:
+        ) or get_disagg().disaggregation_mode in (
+            DisaggregationMode.DECODE,
+            DisaggregationMode.DECODE.value,
+        ):
             return result
         return original_match(wrapper, key, req, result)
 

@@ -2,6 +2,7 @@ import sys
 import unittest
 from concurrent.futures import Future
 from contextvars import ContextVar
+from enum import Enum
 from functools import wraps
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
@@ -209,15 +210,19 @@ class DecodeIntegrationTest(unittest.TestCase):
         class SchedulerMixin:
             process_decode_queue = Mock()
 
+        class FakeDisaggregationMode(Enum):
+            DECODE = "decode"
+            PREFILL = "prefill"
+
         self.status = SimpleNamespace(PENDING="pending", READY="ready", FAILED="failed")
-        self.disagg_mode = SimpleNamespace(DECODE="decode", PREFILL="prefill")
+        self.disagg_mode = FakeDisaggregationMode
         self.memory_cfg = SimpleNamespace(
             enable_unified_cache_external_linker=True,
             disable_radix_cache=False,
             enable_hierarchical_cache=False,
         )
         self.disagg_cfg = SimpleNamespace(
-            disaggregation_mode=self.disagg_mode.DECODE,
+            disaggregation_mode=self.disagg_mode.DECODE.value,
             disaggregation_decode_enable_radix_cache=True,
             disaggregation_decode_retraction_backup="none",
         )
@@ -411,12 +416,15 @@ class FlushCacheGuardTest(unittest.TestCase):
         disagg.decode_schedule_batch_mixin = SimpleNamespace(
             maybe_cache_unfinished_req=Mock()
         )
+
+        class FakeDisaggregationMode(Enum):
+            DECODE = "decode"
+            PREFILL = "prefill"
+
         disagg_utils = ModuleType("sglang.srt.disaggregation.utils")
-        disagg_utils.DisaggregationMode = SimpleNamespace(
-            DECODE="decode", PREFILL="prefill"
-        )
+        disagg_utils.DisaggregationMode = FakeDisaggregationMode
         self.disagg_cfg = SimpleNamespace(
-            disaggregation_mode=disagg_utils.DisaggregationMode.DECODE
+            disaggregation_mode=FakeDisaggregationMode.DECODE.value
         )
         runtime_context = ModuleType("sglang.srt.runtime_context")
         runtime_context.get_disagg = lambda: self.disagg_cfg

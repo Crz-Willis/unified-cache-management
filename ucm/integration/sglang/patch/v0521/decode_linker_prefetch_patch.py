@@ -39,7 +39,8 @@ def apply():
             manager = original(queue)
             memory, disagg = get_memory(), get_disagg()
             if (
-                disagg.disaggregation_mode != DisaggregationMode.DECODE
+                disagg.disaggregation_mode
+                not in (DisaggregationMode.DECODE, DisaggregationMode.DECODE.value)
                 or not memory.enable_unified_cache_external_linker
             ):
                 return manager

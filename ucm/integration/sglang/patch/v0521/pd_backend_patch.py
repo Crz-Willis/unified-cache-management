@@ -105,7 +105,10 @@ def apply():
                 or memory.disable_radix_cache
             ):
                 raise ValueError("UCM PD requires the external linker and radix cache")
-            is_decode = disagg.disaggregation_mode == DisaggregationMode.DECODE
+            is_decode = disagg.disaggregation_mode in (
+                DisaggregationMode.DECODE,
+                DisaggregationMode.DECODE.value,
+            )
             if is_decode and (
                 not disagg.disaggregation_decode_enable_radix_cache
                 or memory.enable_hierarchical_cache

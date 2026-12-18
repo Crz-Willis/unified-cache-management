@@ -822,7 +822,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._record_metrics(load_requests_total=1)
         return True
 
-    def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
+    def prefetch(
+        self,
+        transfers: list[PoolTransfer],
+        *,
+        ready_events: list[object] | None = None,
+    ) -> Future[bool] | None:
         """Queue all-layer restoration; completion means device writes stopped."""
         if self._closed or not self._load_thread.is_alive():
             return None
@@ -830,7 +835,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
         if not expanded:
             return None
         self._freeze_gc_once()
-        ready_events = self._record_transfer_events()
+        if ready_events is None:
+            ready_events = self._record_transfer_events()
         future: Future[bool] = Future()
         observation = LinkerOperation.begin(self._metrics_enabled, "prefetch")
         self._load_queue.put(_PrefetchLoad(expanded, ready_events, future, observation))

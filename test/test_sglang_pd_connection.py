@@ -232,6 +232,7 @@ class UcmPDTest(unittest.TestCase):
             bootstrap_room_pointer=123,
         )
         mgr = object.__new__(pd.UcmKVManager)
+        mgr.is_mla_backend = False
         mgr.pp_size = 1
         mgr.dcp_size = 1
         mgr.attn_cp_size = 1
@@ -262,8 +263,10 @@ class UcmPDTest(unittest.TestCase):
         linker._metrics_enabled = False
         linker._metrics_logger = None
         linker._tp_rank = tp_rank
+        linker._attn_cp_rank = 0
         linker._dp_rank = 0
         linker._attn_dp_rank = 0
+        linker._owned_layers = None
         linker._dump_ranks = dump_ranks
         linker._lookup_progress = OrderedDict()
         linker._pending_loads = {}
@@ -625,3 +628,136 @@ class UcmPDTest(unittest.TestCase):
         self.assertEqual(sent1, [])
         self.assertEqual(w0.pending_offloads, [])
         self.assertEqual(w1.pending_offloads, [])
+
+    def test_layer_split_decode_waits_for_all_cp_ranks_before_prefetch(self):
+        mgr, room = self.manager, self.room
+        mgr.request_status[room] = poll.WaitingForInput
+        mgr.decode_rooms[room] = pd._DecodeRoom(
+            np.arange(128).reshape(2, 64), [], 0, expected_senders=2
+        )
+        metadata = []
+        mgr._write_aux = lambda index, aux: metadata.append((index, aux))
+        loads = []
+
+        def prefetch(transfers, *, ready_events):
+            future = Future()
+            loads.append((transfers[0], ready_events, future))
+            return future
+
+        mgr.linker = SimpleNamespace(prefetch=prefetch)
+        # CP1 finishes final chunk first without aux; prefetch must wait for CP0.
+        mgr._handle_decode(
+            b"KV_DONE",
+            room,
+            {"chunk": 1, "start": 1, "keys": ["b"], "cp_rank": 1},
+            [],
+        )
+        self.assertEqual(len(loads), 0)
+        self.assertEqual(metadata, [])
+        self.assertEqual(mgr.poll_decode(room), poll.WaitingForInput)
+
+        # CP0 finishes final chunk with aux; chunk 1 now dispatches exactly once.
+        mgr._handle_decode(
+            b"KV_DONE",
+            room,
+            {"chunk": 1, "start": 1, "keys": ["b"], "cp_rank": 0},
+            [b"aux"],
+        )
+        self.assertEqual(len(loads), 1)
+        self.assertEqual(metadata, [(0, [b"aux"])])
+        loads[0][2].set_result(True)
+        self.assertEqual(mgr.poll_decode(room), poll.WaitingForInput)
+
+        # Chunk 0 also waits for both CP ranks before prefetching.
+        mgr._handle_decode(
+            b"KV_CHUNK_READY",
+            room,
+            {"chunk": 0, "start": 0, "keys": ["a"], "cp_rank": 0},
+            [],
+        )
+        self.assertEqual(len(loads), 1)
+        mgr._handle_decode(
+            b"KV_CHUNK_READY",
+            room,
+            {"chunk": 0, "start": 0, "keys": ["a"], "cp_rank": 1},
+            [],
+        )
+        self.assertEqual(len(loads), 2)
+        loads[1][2].set_result(True)
+        self.assertEqual(mgr.poll_decode(room), poll.Success)
+
+    def test_layer_split_decode_rejects_inconsistent_chunk_metadata(self):
+        mgr, room = self.manager, self.room
+        mgr.request_status[room] = poll.WaitingForInput
+        mgr.decode_rooms[room] = pd._DecodeRoom(
+            np.arange(128).reshape(2, 64), [], 0, expected_senders=2
+        )
+        mgr._handle_decode(
+            b"KV_CHUNK_READY",
+            room,
+            {"chunk": 0, "start": 0, "keys": ["a"], "cp_rank": 0},
+            [],
+        )
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            mgr._handle_decode(
+                b"KV_CHUNK_READY",
+                room,
+                {"chunk": 0, "start": 0, "keys": ["x"], "cp_rank": 1},
+                [],
+            )
+
+    def test_layer_split_prefill_only_cp0_sends_aux_and_includes_cp_rank(self):
+        buf = (ctypes.c_char * 4)(*b"meta")
+        for cp_rank, expected_aux in ((0, [b"meta"]), (1, [])):
+            mgr = object.__new__(pd.UcmKVManager)
+            mgr.request_status = {self.room: poll.Transferring}
+            mgr.check_status = mgr.request_status.__getitem__
+            mgr.update_status = mgr.request_status.__setitem__
+            mgr.is_dsa_layer_split = True
+            mgr.attn_cp_rank = cp_rank
+            mgr._aux_rows = lambda index: [(ctypes.addressof(buf), 4)]
+            sent = []
+            mgr._send = lambda peer, kind, room, payload, aux=(): sent.append(
+                (peer, kind, room, payload, aux)
+            )
+            done = Future()
+            done.set_result(True)
+            chunk = pd._OffloadChunk(0, ["k0"], done, None, True, 0)
+            state = pd._PrefillRoom(
+                subscribers={("127.0.0.1", 6000)},
+                chunks=[chunk],
+            )
+            self.assertEqual(mgr.poll_prefill(self.room, state), poll.Success)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0][1], b"KV_DONE")
+            self.assertEqual(sent[0][3]["cp_rank"], cp_rank)
+            self.assertEqual(sent[0][4], expected_aux)
+
+    def test_layerwise_linker_wait_pc_keys_waits_for_receipts_and_empty_shard(self):
+        linker = object.__new__(linker_module.UcmLayerWiseLinker)
+        receipt = Future()
+        linker._page_receipts = {1: ("k0", receipt)}
+        linker._owned_layers = (0, 1)
+        lookup_calls = []
+        linker._expand = lambda transfers: transfers
+        linker._page_transfers = lambda transfers, **kwargs: transfers
+        linker.adapter = SimpleNamespace(
+            lookup=lambda probes, keys: lookup_calls.append(list(keys)) or [len(keys)]
+        )
+        tracker = tracker_module.OffloadWriteTracker(
+            SimpleNamespace(cache_linker=linker)
+        )
+
+        wait_future = tracker.wait_keys(["k0"])
+        self.assertFalse(wait_future.done())
+        self.assertEqual(lookup_calls, [])
+        receipt.set_result(True)
+        self.assertTrue(wait_future.done())
+        self.assertTrue(wait_future.result())
+
+        # Empty-shard CP ranks resolve immediately without invoking lookup.
+        linker._owned_layers = ()
+        empty_future = tracker.wait_keys(["missing"])
+        self.assertTrue(empty_future.done())
+        self.assertTrue(empty_future.result())
+        self.assertEqual(lookup_calls, [])

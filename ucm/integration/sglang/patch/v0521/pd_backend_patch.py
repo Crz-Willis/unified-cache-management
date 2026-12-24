@@ -9,10 +9,16 @@ from functools import wraps
 def apply():
     import torch
     from sglang.srt.arg_groups import choices
-    from sglang.srt.disaggregation import decode, prefill, utils
+    from sglang.srt.disaggregation import (
+        decode,
+        decode_hicache_mixin,
+        prefill,
+        utils,
+    )
     from sglang.srt.disaggregation.base import KVPoll
     from sglang.srt.disaggregation.utils import DisaggregationMode
     from sglang.srt.managers import disagg_service
+    from sglang.srt.mem_cache.hicache_storage import PoolName
     from sglang.srt.runtime_context import get_disagg, get_memory
 
     from . import tail_offload_patch
@@ -91,6 +97,28 @@ def apply():
                 manager = original(queue)
             finally:
                 constructing_queue.reset(token)
+            if is_decode:
+                backport_active = getattr(
+                    decode_hicache_mixin.DecodeHiCachePreallocMixin._build_decode_prefix_match,
+                    "_ucm_prefetch_backport",
+                    False,
+                )
+                if backport_active:
+                    enabled = manager.linker.decode_prefetch
+                    if enabled:
+                        if manager.pp_size > 1:
+                            raise ValueError(
+                                "UCM decode prefetch requires pp_size == 1"
+                            )
+                        if (
+                            PoolName.SWA in manager.linker.pool_group.sources.values()
+                            or queue._uses_swa_tail_prealloc()
+                        ):
+                            raise ValueError(
+                                "UCM decode prefetch does not support SWA models"
+                            )
+                    queue.scheduler.enable_decode_linker_prefetch = enabled
+                    queue.scheduler.enable_decode_hicache = enabled
             return manager
 
         return init_kv_manager

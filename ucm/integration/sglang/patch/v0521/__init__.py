@@ -15,6 +15,41 @@ from . import registry_patch
 logger = init_logger(__name__)
 
 
+def _apply_ucm_pd_patches(unified_cache_linker, version: str) -> None:
+    from sglang.srt.disaggregation import decode, prefill
+
+    if not hasattr(
+        prefill.SchedulerDisaggregationPrefillMixin,
+        "cache_unfinished_disagg_prefill",
+    ):
+        logger.warning(
+            "Skipping UCM PD patches for SGLang %s: prefill mixin lacks "
+            "cache_unfinished_disagg_prefill.",
+            version,
+        )
+        return
+
+    from . import decode_prefetch_patch, pd_backend_patch
+
+    wrapper_cls = unified_cache_linker.UnifiedCacheLinkerWrapper
+    has_v0521_restore = hasattr(decode.DecodeRequest, "hicache_restore_lock_receipt")
+    if not hasattr(wrapper_cls, "prefetch") and has_v0521_restore:
+        from . import decode_linker_prefetch_patch, linker_prefetch_patch
+
+        linker_prefetch_patch.apply()
+        decode_linker_prefetch_patch.apply()
+    else:
+        logger.info(
+            "Skipping 0.5.21 decode prefetch backport for SGLang %s "
+            "(native_prefetch=%s, v0521_restore=%s).",
+            version,
+            hasattr(wrapper_cls, "prefetch"),
+            has_v0521_restore,
+        )
+    pd_backend_patch.apply()
+    decode_prefetch_patch.apply()
+
+
 def apply() -> None:
     version = importlib.metadata.version("sglang")
     if patch_package_for(version) != "v0521":
@@ -54,7 +89,5 @@ def apply() -> None:
     server_args_patch.apply()
     registry_patch.apply()
     if os.environ.get("ENABLE_UCM_PD_PATCH") == "1":
-        from . import pd_backend_patch
-
-        pd_backend_patch.apply()
+        _apply_ucm_pd_patches(unified_cache_linker, version)
     logger.info("Applied UCM SGLang dynamic linker patch for %s.", version)

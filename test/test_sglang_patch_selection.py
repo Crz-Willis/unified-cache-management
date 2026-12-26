@@ -3,6 +3,8 @@
 import importlib
 import importlib.abc
 import importlib.metadata
+import inspect
+import itertools
 import logging
 import os
 import sys
@@ -73,6 +75,59 @@ class PatchSelectionTest(unittest.TestCase):
         ):
             with self.subTest(version=version):
                 self.assertEqual(patch_module.patch_package_for(version), expected)
+
+    def test_pd_prefetch_requires_both_switches_on_shared_releases(self):
+        entry = load_source(
+            "ucm/integration/sglang/patch/v0521/__init__.py",
+            importlib=importlib,
+            inspect=inspect,
+            os=os,
+            patch_package_for=patch_module.patch_package_for,
+            server_args_patch=Mock(),
+            registry_patch=Mock(),
+        )
+        entry.__package__ = "_test_pd_switches"
+        registry = types.SimpleNamespace(
+            create_unified_radix_cache=lambda ctx, cache_class: None
+        )
+        for version in ("0.5.21", "0.5.22"):
+            for pd, prefetch in itertools.product((False, True), repeat=2):
+                modules = types.SimpleNamespace(
+                    pd_backend_patch=Mock(),
+                    linker_prefetch_patch=Mock(),
+                    decode_prefetch_patch=Mock(),
+                    decode_linker_prefetch_patch=Mock(),
+                )
+                stubs = {
+                    entry.__package__: modules,
+                    "sglang.srt": types.SimpleNamespace(server_args=Mock()),
+                    "sglang.srt.mem_cache": types.SimpleNamespace(registry=registry),
+                    "sglang.srt.mem_cache.unified_cache": types.SimpleNamespace(
+                        unified_cache_linker=Mock()
+                    ),
+                }
+                env = {"ENABLE_UCM_PD_PATCH": str(int(pd))}
+                if prefetch:
+                    env["ENABLE_UCM_PD_PREFETCH_PATCH"] = "1"
+                with (
+                    self.subTest(version=version, pd=pd, prefetch=prefetch),
+                    patch.dict(os.environ, env),
+                    patch.dict(sys.modules, stubs),
+                    patch.object(importlib.metadata, "version", return_value=version),
+                ):
+                    entry.apply()
+                    if pd:
+                        modules.pd_backend_patch.apply.assert_called_once_with(
+                            enable_linker_prefetch=prefetch
+                        )
+                    else:
+                        modules.pd_backend_patch.apply.assert_not_called()
+                    for hook in (
+                        modules.linker_prefetch_patch,
+                        modules.decode_prefetch_patch,
+                        modules.decode_linker_prefetch_patch,
+                    ):
+                        self.assertEqual(hook.apply.call_count, int(pd and prefetch))
 
     def test_disabled_hook_does_not_probe_framework(self):
         os.environ["ENABLE_UCM_PATCH"] = "0"

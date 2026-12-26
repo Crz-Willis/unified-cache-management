@@ -14,6 +14,7 @@ from unittest.mock import Mock, call, patch
 
 import numpy as np
 import pytest
+from common.sglang_utils import load_source
 
 X, Y = b"x" * 16, b"y" * 16
 
@@ -238,6 +239,16 @@ def put(linker, store, keys="x"):
     node = enqueue(linker, keys)
     job, _ = store.take("dump")
     return job, node
+
+
+def test_pd_rejects_v2_before_device_prefetch(linker):
+    pd = load_source(
+        "ucm/integration/sglang/patch/v0521/pd_conn.py",
+        definitions={"UcmKVManager"},
+        CommonKVManager=object,
+    )
+    with pytest.raises(ValueError, match="store_pipeline=ASU"):
+        pd.UcmKVManager(SimpleNamespace(shared_linker=linker), "decode", None)
 
 
 def test_cache_domains_and_mamba_counter(make, store):

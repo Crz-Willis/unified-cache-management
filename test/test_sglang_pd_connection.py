@@ -947,7 +947,7 @@ class UcmPDTest(unittest.TestCase):
         tail.set_result(True)
         self.assertEqual(self.manager._poll_prefill(self.room, room), poll.Failed)
 
-    def test_tail_offload_follows_cache_and_holds_failed_bootstrap(self):
+    def _apply_backend(self, *, enable_linker_prefetch=False):
         class TransferBackend(enum.Enum):
             DEFAULT = "default"
 
@@ -971,7 +971,7 @@ class UcmPDTest(unittest.TestCase):
             TransferBackend=TransferBackend,
             KVClassType=Mock(),
             get_kv_class=Mock(_ucm_pd=False),
-            DisaggregationMode=pd.DisaggregationMode,
+            DisaggregationMode=SimpleNamespace(DECODE=SimpleNamespace(value="decode")),
         )
         modules = {
             "_test_pd": SimpleNamespace(pd_conn=pd, tail_offload_patch=tail_patch),
@@ -989,13 +989,53 @@ class UcmPDTest(unittest.TestCase):
             "sglang.srt.managers": SimpleNamespace(disagg_service=Mock()),
             "sglang.srt.runtime_context": SimpleNamespace(
                 get_disagg=lambda: SimpleNamespace(
-                    disaggregation_transfer_backend="ucm"
+                    disaggregation_transfer_backend="ucm",
+                    disaggregation_mode="decode",
+                    disaggregation_decode_enable_radix_cache=True,
+                    disaggregation_decode_retraction_backup="cpu_tensor",
                 ),
                 get_memory=Mock(),
             ),
         }
         with patch.dict(sys.modules, modules):
-            backend.apply()
+            backend.apply(enable_linker_prefetch=enable_linker_prefetch)
+        return modules
+
+    def test_decode_prefetch_uses_switch_without_linker_config(self):
+        modules = self._apply_backend(enable_linker_prefetch=True)
+        disagg = modules["sglang.srt.disaggregation"]
+        runtime = modules["sglang.srt.runtime_context"]
+        runtime.get_memory.return_value = SimpleNamespace(
+            enable_unified_cache_external_linker=True,
+            disable_radix_cache=False,
+            enable_hierarchical_cache=False,
+        )
+        init = disagg.decode.DecodePreallocQueue._init_kv_manager
+        for pp_size, sources, expected in (
+            (1, (), True),
+            (1, (pool_name.KV,), True),
+            (1, (pool_name.SWA,), False),
+            (2, (), False),
+        ):
+            with self.subTest(pp_size=pp_size, sources=sources):
+                queue = SimpleNamespace(
+                    transfer_backend=disagg.utils.TransferBackend("ucm"),
+                    scheduler=SimpleNamespace(enable_hisparse=False),
+                    pp_size=pp_size,
+                )
+                init.__wrapped__.return_value = SimpleNamespace(
+                    state_sources=sources, linker=SimpleNamespace()
+                )
+                with patch.object(tail_patch, "apply"):
+                    init(queue)
+                self.assertIs(queue.scheduler.enable_decode_linker_prefetch, expected)
+                self.assertIs(queue.scheduler.enable_decode_hicache, expected)
+
+    def test_tail_offload_follows_cache_and_holds_failed_bootstrap(self):
+        modules = self._apply_backend()
+        prefill = modules["sglang.srt.disaggregation"].prefill
+        mixin = prefill.SchedulerDisaggregationPrefillMixin
+        cache = mixin.cache_unfinished_disagg_prefill.__wrapped__
 
         sender = pd.UcmKVSender()
         sender.kv_mgr = self.manager

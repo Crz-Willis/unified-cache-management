@@ -56,5 +56,16 @@ def apply() -> None:
     if os.environ.get("ENABLE_UCM_PD_PATCH") == "1":
         from . import pd_backend_patch
 
-        pd_backend_patch.apply()
+        enable_prefetch = os.environ.get("ENABLE_UCM_PD_PREFETCH_PATCH") == "1"
+        pd_backend_patch.apply(enable_linker_prefetch=enable_prefetch)
+        if enable_prefetch:
+            from . import (
+                decode_linker_prefetch_patch,
+                decode_prefetch_patch,
+                linker_prefetch_patch,
+            )
+
+            linker_prefetch_patch.apply()
+            decode_prefetch_patch.apply()
+            decode_linker_prefetch_patch.apply()
     logger.info("Applied UCM SGLang dynamic linker patch for %s.", version)

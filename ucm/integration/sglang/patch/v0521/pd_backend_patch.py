@@ -6,7 +6,7 @@ from contextvars import ContextVar
 from functools import wraps
 
 
-def apply():
+def apply(*, enable_linker_prefetch=False):
     import torch
     from sglang.srt.arg_groups import choices
     from sglang.srt.disaggregation import decode, prefill, utils
@@ -84,6 +84,14 @@ def apply():
                 manager = original(queue)
             finally:
                 constructing_queue.reset(token)
+            if is_decode and enable_linker_prefetch:
+                # Restore covers full KV pages within one pipeline stage.
+                enabled = (
+                    queue.pp_size == 1
+                    and pd_conn.PoolName.SWA not in manager.state_sources
+                )
+                queue.scheduler.enable_decode_linker_prefetch = enabled
+                queue.scheduler.enable_decode_hicache = enabled
             return manager
 
         return init_kv_manager

@@ -8,6 +8,8 @@ The function runs with the original decode module globals.
 from __future__ import annotations
 
 
+# Preserve the upstream layout so the scheduling diff stays reviewable.
+# fmt: off
 def pop_preallocated(
     self,
     rids_to_check: Optional[List[str]] = None,
@@ -127,6 +129,12 @@ def pop_preallocated(
 
         if not decode_req.waiting_for_input:
             continue
+
+        prefetch_rejected = getattr(decode_req, "_ucm_prefetch_rejected", False)
+        if prefetch_rejected and not self.tree_cache.check_prefetch_progress(
+            decode_req.req.cache_request_handle
+        ):
+            break
 
         if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
             break
@@ -296,6 +304,16 @@ def pop_preallocated(
                 failed_reqs.append(decode_req)
                 indices_to_remove.add(i)
                 continue
+        # SGLang #47919: advertise only the prefix accepted by the linker.
+        if self.scheduler.enable_decode_hicache and not prefetch_rejected:
+            if self._start_hicache_prefetch(decode_req.req, prefix_match) is False:
+                # Re-admit after the cancelled writes drain, without resubmitting.
+                decode_req._ucm_prefetch_rejected = True
+                if prefix_match.l1_prefix_len > 0:
+                    self._release_matched_prefix_lock(decode_req.req)
+                break
+            if prefix_match is not None:
+                total_prefix_len = prefix_match.decode_prefix_len
         dst_kv_indices = self._pre_alloc(
             decode_req.req,
             prefix_indices,
@@ -303,12 +321,13 @@ def pop_preallocated(
             total_prefix_len,
         )
         decode_req.prefix_match = prefix_match
-        if self.scheduler.enable_decode_hicache:
-            self._start_hicache_prefetch(decode_req.req, prefix_match)
         hisparse_req_budget -= 1
         # Recompute from actual pool state for the next queue entry.
         # This accounts for page rounding and newly locked evictable cache.
-        if prefix_match is not None:
+        if (
+            prefix_match is not None
+            and not self.scheduler.enable_decode_linker_prefetch
+        ):
             reserved_restore_tokens += prefix_match.restore_token_count
         full_allocatable_tokens = self._allocatable_token_budgets(
             retractable_tokens=retractable_tokens,
@@ -499,3 +518,4 @@ def pop_preallocated(
     ]
 
     return preallocated_reqs, failed_reqs
+# fmt: on

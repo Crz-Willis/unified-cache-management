@@ -221,7 +221,7 @@ class UcmKVManager(CommonKVManager):
 
     def __init__(self, args, disaggregation_mode, server_args, is_mla_backend=False):
         self.linker = args.shared_linker
-        config = self.linker.adapter._store_config
+        config = getattr(self.linker.adapter, "_store_config", {})
         if str(config.get("store_pipeline", "")).strip().upper() != "ASU":
             raise ValueError("UCM PD requires store_pipeline=ASU")
         if args.num_draft_entries:

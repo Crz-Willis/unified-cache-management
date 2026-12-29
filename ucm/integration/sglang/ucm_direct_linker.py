@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import threading
 import time
 from collections import OrderedDict, deque
@@ -50,6 +51,7 @@ from ucm.integration.sglang.ucm_direct_store_adapter import (
 )
 
 logger = logging.getLogger(__name__)
+_PD_SMOKE_LOG = os.getenv("UCM_PD_SMOKE_LOG") == "1"
 device_module = get_device_module()
 _LOOKUP_PROGRESS_MAX_REQUESTS = 128
 _OFFLOAD_POLL_INTERVAL_S = 0.005
@@ -944,6 +946,16 @@ class UcmDirectLinker(UnifiedCacheLinker):
             raise RuntimeError(f"UCM load for rid={rid} is already queued.")
         self._pending_loads[rid] = expanded
         self._record_metrics(load_requests_total=1)
+        if _PD_SMOKE_LOG and self._tp_rank == 0 and self._attn_cp_rank == 0:
+            pages = next(
+                (len(t.keys) for t in transfers if t.name == PoolName.KV and t.keys),
+                0,
+            )
+            logger.info(
+                "[UCM-PC] role=prefill mode=layer_wise request_id=%s queued_pages=%d",
+                rid,
+                pages,
+            )
         return True
 
     def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
 )
 
 logger = logging.getLogger(__name__)
+_PD_SMOKE_LOG = os.getenv("UCM_PD_SMOKE_LOG") == "1"
 
 
 @dataclass
@@ -292,6 +294,14 @@ def _finish_prefetch(wrapper, request, *, publish):
         else:
             node = _publish(wrapper, state)
             start = len(state.prefix)
+            linker = wrapper.cache_linker
+            if _PD_SMOKE_LOG and linker._tp_rank == 0 and linker._attn_cp_rank == 0:
+                logger.info(
+                    "[UCM-PC] role=%s mode=prefetch request_id=%s restored_tokens=%d",
+                    "decode" if state.for_decode else "prefill",
+                    request.rid,
+                    len(state.key) - start,
+                )
             if not state.for_decode:
                 cache.prefetch_loaded_tokens_by_reqid[request] = len(state.key) - start
                 cache.prefetch_loaded_storage_start_by_reqid[request] = start

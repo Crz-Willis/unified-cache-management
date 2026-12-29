@@ -7,6 +7,7 @@ from __future__ import annotations
 import ctypes
 import json
 import logging
+import os
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -32,6 +33,7 @@ from sglang.srt.utils.network import NetworkAddress
 from ucm.integration.sglang.offload_write_tracker import OffloadWriteTracker
 
 logger = logging.getLogger(__name__)
+_PD_SMOKE_LOG = os.getenv("UCM_PD_SMOKE_LOG") == "1"
 # Bound non-blocking control drains per poll() to avoid starving the scheduler loop.
 _MAX_CONTROL_MESSAGES_PER_PUMP = 256
 
@@ -713,6 +715,15 @@ class UcmKVManager(CommonKVManager):
                 self._abort_decode(room, "Incomplete UCM PD page coverage")
             else:
                 self.update_status(room, KVPoll.Success)
+                if (
+                    _PD_SMOKE_LOG
+                    and status != KVPoll.Success
+                    and self.attn_tp_rank == 0
+                    and self.attn_cp_rank == 0
+                ):
+                    logger.info(
+                        "[UCM-PD] room=%s transfer_pages=%d", room, len(state.slots)
+                    )
         return self.check_status(room)
 
     def is_abort_release_safe(self, bootstrap_room, required_acks):
@@ -774,6 +785,13 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
 
     def pop_decode_prefix_len(self):
         self.prefix_len = super().pop_decode_prefix_len()
+        mgr = self.kv_mgr
+        if _PD_SMOKE_LOG and mgr.attn_tp_rank == 0 and mgr.attn_cp_rank == 0:
+            logger.info(
+                "[UCM-PD] room=%s decode_prefix_len=%d",
+                self.bootstrap_room,
+                self.prefix_len,
+            )
         return self.prefix_len
 
     def send(self, kv_indices, state_indices=None, num_kv_tokens=None):

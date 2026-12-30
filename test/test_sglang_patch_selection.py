@@ -33,6 +33,8 @@ boot_module = load_source(
 def prefetch_hooks(**extra):
     return types.SimpleNamespace(
         linker_prefetch=Mock(),
+        pd_cache=Mock(),
+        decode_prefetch=Mock(),
         **extra,
     )
 
@@ -132,6 +134,8 @@ class PatchSelectionTest(unittest.TestCase):
                     else:
                         hooks.pd_backend_patch.apply.assert_not_called()
                     hooks.linker_prefetch.apply.assert_not_called()
+                    hooks.decode_prefetch.apply.assert_not_called()
+                    self.assertEqual(hooks.pd_cache.apply.call_count, int(pd))
 
     def test_disabled_hook_does_not_probe_framework(self):
         os.environ["ENABLE_UCM_PATCH"] = "0"

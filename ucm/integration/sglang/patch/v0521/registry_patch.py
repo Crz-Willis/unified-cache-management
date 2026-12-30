@@ -25,9 +25,10 @@ def _install_prefetch(cache, linker, role) -> bool:
 
     linker_prefetch.apply()
     if is_decode:
-        from . import decode_prefetch
+        from . import decode_prefetch, pd_cache
 
         decode_prefetch.apply()
+        pd_cache.apply()
     return True
 
 

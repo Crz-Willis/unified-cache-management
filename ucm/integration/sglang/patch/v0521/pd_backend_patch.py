@@ -6,6 +6,29 @@ from contextvars import ContextVar
 from functools import wraps
 
 
+def _patch_cache_lifecycle(UnifiedCacheLinkerWrapper, UnifiedRadixCache):
+    original_reset = UnifiedCacheLinkerWrapper.reset
+
+    @wraps(original_reset)
+    def reset(wrapper):
+        manager = getattr(wrapper.cache, "_ucm_pd_manager", None)
+        if manager is not None:
+            manager.prepare_reset()
+        return original_reset(wrapper)
+
+    original_release = UnifiedRadixCache.release_host_resources
+
+    @wraps(original_release)
+    def release_host_resources(cache):
+        manager = getattr(cache, "_ucm_pd_manager", None)
+        if manager is not None:
+            manager.teardown()
+        return original_release(cache)
+
+    UnifiedCacheLinkerWrapper.reset = reset
+    UnifiedRadixCache.release_host_resources = release_host_resources
+
+
 def apply():
     import torch
     from sglang.srt.arg_groups import choices
@@ -13,6 +36,10 @@ def apply():
     from sglang.srt.disaggregation.base import KVPoll
     from sglang.srt.disaggregation.utils import DisaggregationMode
     from sglang.srt.managers import disagg_service
+    from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+        UnifiedCacheLinkerWrapper,
+    )
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
     from sglang.srt.runtime_context import get_disagg, get_memory
 
     from . import pd_conn, tail_offload_patch
@@ -84,12 +111,27 @@ def apply():
                 manager = original(queue)
             finally:
                 constructing_queue.reset(token)
+            if is_decode:
+                queue.tree_cache.linker._ucm_decode_cache = True
             return manager
 
         return init_kv_manager
 
     for queue_cls in (prefill.PrefillBootstrapQueue, decode.DecodePreallocQueue):
         queue_cls._init_kv_manager = wrap_init(queue_cls._init_kv_manager)
+
+    original_metadata = decode.DecodePreallocQueue._send_kv_metadata
+
+    @wraps(original_metadata)
+    def send_kv_metadata(queue, decode_req, *args, **kwargs):
+        if (
+            isinstance(decode_req.kv_receiver, pd_conn.UcmKVReceiver)
+            and not decode_req.is_rebootstrap
+        ):
+            decode_req.req._ucm_pd_stores_prompt = True
+        return original_metadata(queue, decode_req, *args, **kwargs)
+
+    decode.DecodePreallocQueue._send_kv_metadata = send_kv_metadata
 
     original_create_sender = prefill.PrefillBootstrapQueue.create_sender
 
@@ -135,6 +177,8 @@ def apply():
         "_retire_aborted_prefill_result",
     ):
         setattr(mixin, name, wrap_prefill_retirement(getattr(mixin, name)))
+
+    _patch_cache_lifecycle(UnifiedCacheLinkerWrapper, UnifiedRadixCache)
 
     original_poll = prefill.poll_and_all_reduce_attn_cp_tp_group
 

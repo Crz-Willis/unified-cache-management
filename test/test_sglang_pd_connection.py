@@ -997,6 +997,12 @@ class UcmPDTest(unittest.TestCase):
             "sglang.srt.disaggregation.base": SimpleNamespace(KVPoll=poll),
             "sglang.srt.disaggregation.utils": utils,
             "sglang.srt.managers": SimpleNamespace(disagg_service=Mock()),
+            "sglang.srt.mem_cache.unified_cache.unified_cache_linker": SimpleNamespace(
+                UnifiedCacheLinkerWrapper=Mock()
+            ),
+            "sglang.srt.mem_cache.unified_radix_cache": SimpleNamespace(
+                UnifiedRadixCache=Mock()
+            ),
             "sglang.srt.runtime_context": SimpleNamespace(
                 get_disagg=lambda: SimpleNamespace(
                     disaggregation_transfer_backend="ucm"

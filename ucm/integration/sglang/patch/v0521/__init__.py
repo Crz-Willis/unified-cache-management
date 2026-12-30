@@ -55,7 +55,8 @@ def apply() -> None:
     linker_config.apply()
     registry_patch.apply()
     if os.environ.get("ENABLE_UCM_PD_PATCH") == "1":
-        from . import pd_backend_patch
+        from . import pd_backend_patch, pd_cache
 
         pd_backend_patch.apply()
+        pd_cache.apply()
     logger.info("Applied UCM SGLang dynamic linker patch for %s.", version)

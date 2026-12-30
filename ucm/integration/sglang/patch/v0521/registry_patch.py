@@ -100,6 +100,10 @@ def apply() -> None:
             server_args, "_ucm_linker_load_options", ("layer_wise", "timeout", False)
         )
         role = get_disagg().disaggregation_mode
+        if role == "prefill":
+            from . import p2p_patch
+
+            p2p_patch.apply()
         prefetch = _install_prefetch(cache, linker, role)
         cache.init_cache_linker(linker)
         if role == "decode":

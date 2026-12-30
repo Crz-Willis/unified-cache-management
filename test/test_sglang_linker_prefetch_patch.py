@@ -1114,6 +1114,92 @@ class DecodeIntegrationTest(unittest.TestCase):
         )
         return entry, future, build_transfer
 
+    def test_p2p_indexer_excludes_uninstalled_storage_slots(self):
+        entry, future, _ = self._prepare_linker_read()
+        q = self.prealloc
+        q.kv_manager.kv_args.state_types = [self.state_types.DSA]
+        q.token_to_kv_pool.page_size = 4
+        q.req_to_token_pool.req_to_token = np.array(
+            [list(range(4)) + [-1] * 4 + list(range(48, 52))]
+        )
+        self.assertEqual(q.pop_preallocated(), ([entry], []))
+        self.assertFalse(future.done())
+        sent = q._send_kv_metadata.call_args
+        self.assertEqual(sent.kwargs["decode_prefix_len"], 8)
+        # The test page converter returns the first slot of each page.
+        np.testing.assert_array_equal(sent.args[3][0], [48])
+
+    def test_common_sender_aligns_indexer_before_backend_dispatch(self):
+        class Sender:
+            bootstrap_room = 7
+            num_kv_indices = 2
+
+            def _prepare_send_indices(self, kv_indices, state_indices=None):
+                return kv_indices, slice(1, 2), self.last, self.skip
+
+        modules = {
+            "sglang.srt.disaggregation.base.conn": NS(StateType=NS(DSA="dsa")),
+            "sglang.srt.disaggregation.common.conn": NS(CommonKVSender=Sender),
+        }
+        p2p = load_patch("p2p_patch")
+        with patch.dict(sys.modules, modules):
+            p2p.apply()
+            p2p.apply()
+        sender = Sender()
+        mgr = sender.kv_mgr = Mock(kv_args=NS(state_types=["tail", "dsa"]))
+        for last, skip, sizes, expected, failed in (
+            (True, False, [2, 2], [20, 30], False),
+            (True, False, [3], [10, 20, 30], False),
+            (False, False, [2], [10, 20, 30], False),
+            (True, True, [2], [10, 20, 30], False),
+            (True, False, [3, 2], [10, 20, 30], True),
+            (True, False, [1], [10, 20, 30], True),
+            (True, False, [None], [10, 20, 30], True),
+        ):
+            with self.subTest(last=last, skip=skip, sizes=sizes):
+                sender.last, sender.skip = last, skip
+                peers = {
+                    i: NS(
+                        is_dummy=False,
+                        dst_state_indices=(
+                            [[8], list(range(n))] if n is not None else []
+                        ),
+                    )
+                    for i, n in enumerate(sizes)
+                }
+                peers[-1] = NS(is_dummy=True)
+                mgr.transfer_infos = {7: peers}
+                mgr.conclude_failure.reset_mock()
+                state = [[7], [10, 20, 30]]
+                result = sender._prepare_send_indices([30], state)
+                self.assertEqual(result, ([30], slice(1, 2), last, skip or failed))
+                self.assertEqual(state, [[7], expected])
+                self.assertEqual(mgr.conclude_failure.called, failed)
+
+    def test_p2p_receives_only_delta_while_storage_prefix_is_pending(self):
+        entry, future, _ = self._prepare_linker_read()
+        q = self.prealloc
+        self.cache._ucm_pd_manager = None
+        self.cache.is_swa_enabled = False
+        q.scheduler.enable_decode_linker_prefetch = False
+        q.scheduler.enable_decode_hicache = False
+        self.assertEqual(q._init_kv_manager(), "p2p")
+        self.assertTrue(q.scheduler.enable_decode_hicache)
+        # Use non-contiguous physical pages to distinguish a logical prefix
+        # length from the page IDs advertised to the native receiver.
+        q.req_to_token_pool.req_to_token = [list(range(8)) + list(range(48, 52))]
+        self.assertEqual(q.pop_preallocated(), ([entry], []))
+        q._send_kv_metadata.assert_called_once_with(
+            entry, [48, 49, 50, 51], 4, [], decode_prefix_len=8
+        )
+        self.assertFalse(future.done())
+        entry.hicache_restore_status = self.status.PENDING
+        self.check_restore(entry, self.status.PENDING)
+        future.set_result(True)
+        linker_patch._check_prefetch_events(self.wrapper)
+        self.check_restore(entry, self.status.READY)
+        self.assertFalse(self.wrapper._ucm_prefetches)
+
     def test_peer_rejection_falls_back_to_l1_only_after_write_stops(self):
         entry, future, _ = self._prepare_linker_read()
         future.set_running_or_notify_cancel()
@@ -1264,6 +1350,17 @@ class FlushCacheGuardTest(unittest.TestCase):
         return Mock(
             _ucm_pd_manager=manager, linker=NS(_ucm_prefetches=prefetches or {})
         )
+
+    def test_p2p_does_not_assume_prefill_persisted_the_prompt(self):
+        cache = self._make_cache()
+        cache._ucm_pd_manager = None
+        cache.linker._ucm_decode_cache = True
+        req = NS(last_node=1)
+        self.prebuilt.__wrapped__.side_effect = (
+            lambda *_: self.patch_module._stored_insert.get()
+        )
+        self.assertIsNone(self.prebuilt(req, cache))
+        self.prebuilt.__wrapped__.assert_called_once_with(req, cache)
 
     def test_retraction_does_not_inherit_prompt_writeback_suppression(self):
         req = NS(last_node=1, _ucm_pd_stores_prompt=True)

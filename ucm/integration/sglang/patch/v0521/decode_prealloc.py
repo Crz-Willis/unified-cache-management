@@ -448,7 +448,10 @@ def pop_preallocated(
             StateType.QSA_PENDING: _qsa_pending_payload,
             StateType.QSA_COMPRESSED: _full_kv_pages_payload,
             StateType.SWA: _swa_payload,
-            StateType.DSA: _full_kv_pages_payload,
+            # The storage prefix is still private. Only the delta has valid row slots.
+            StateType.DSA: lambda: kv_to_page_indices(
+                raw_kv_indices, self.token_to_kv_pool.page_size
+            ),
             StateType.DSA_TAIL: _dsa_tail_payload,
             StateType.MINIMAX_INDEX_K: _full_kv_pages_payload,
             StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,

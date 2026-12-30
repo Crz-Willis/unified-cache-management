@@ -293,7 +293,7 @@ class PatchSelectionTest(unittest.TestCase):
             params=Mock(req_to_token_pool=ns()),
             server_args=ns(),
         )
-        hooks = prefetch_hooks(prefill_prefetch=Mock())
+        hooks = prefetch_hooks(prefill_prefetch=Mock(), p2p_patch=Mock())
         common = hooks.linker_prefetch.apply
         prefill = hooks.prefill_prefetch.apply
         decode = hooks.decode_prefetch.apply
@@ -338,6 +338,8 @@ class PatchSelectionTest(unittest.TestCase):
             disagg.disaggregation_mode = "prefill"
             original_match = cache.linker.match
             create(ctx)
+            hooks.p2p_patch.apply.assert_called_once_with()
+            hooks.p2p_patch.apply.reset_mock()
             self.assertIs(cache.linker.match, original_match)
             common.assert_not_called()
             prefill.assert_not_called()
@@ -347,6 +349,8 @@ class PatchSelectionTest(unittest.TestCase):
 
             args._ucm_linker_load_options = ("prefetch", "best_effort", False)
             create(ctx)
+            hooks.p2p_patch.apply.assert_called_once_with()
+            hooks.p2p_patch.apply.reset_mock()
             common.assert_called_once_with()
             prefill.assert_called_once_with(cache, linker)
             self.assertEqual(linker.prefetch_policy, "best_effort")
@@ -368,6 +372,7 @@ class PatchSelectionTest(unittest.TestCase):
                     create(ctx)
                     result = object()
                     self.assertIs(cache.linker.match(None, None, result), result)
+                    hooks.p2p_patch.apply.assert_not_called()
                     prefill.assert_not_called()
                     if enabled:
                         common.assert_called_once_with()

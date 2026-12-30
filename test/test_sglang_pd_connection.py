@@ -781,6 +781,28 @@ class UcmPDTest(unittest.TestCase):
         # Second poll sees done() == True, inspects result() == False, and fails.
         self.assertEqual(mgr._poll_decode(room), poll.Failed)
 
+    def test_pd_cache_lifecycle_waits_for_deferred_release(self):
+        backend = load_source(
+            "ucm/integration/sglang/patch/v0521/pd_backend_patch.py",
+            ContextVar=ContextVar,
+        )
+        mgr = self.manager
+        cache = SimpleNamespace(_ucm_pd_manager=mgr, release_host_resources=Mock())
+        wrapper = SimpleNamespace(cache=cache, reset=Mock())
+        backend._patch_cache_lifecycle(wrapper, cache)
+        with self.assertRaisesRegex(RuntimeError, "live requests"):
+            wrapper.reset(wrapper)
+        mgr.request_status.clear()
+        mgr.prefill_rooms[self.room] = Mock()
+        wrapper.reset(wrapper)
+        self.assertFalse(mgr.prefill_rooms)
+        wrapper.reset.__wrapped__.assert_called_once_with(wrapper)
+        mgr._closed = False
+        mgr._zmq_ctx = Mock()
+        cache.release_host_resources(cache)
+        mgr._zmq_ctx.destroy.assert_called_once_with(linger=0)
+        cache.release_host_resources.__wrapped__.assert_called_once_with(cache)
+
     def test_tail_enqueue_failure_aborts_room_instead_of_raising(self):
         mgr, sender, _, _, sent = self._make_prefill_sender(
             page_hashes=["h0"], num_kv_indices=2
@@ -957,7 +979,7 @@ class UcmPDTest(unittest.TestCase):
         tail.set_result(True)
         self.assertEqual(self.manager._poll_prefill(self.room, room), poll.Failed)
 
-    def test_tail_offload_follows_cache_and_holds_failed_bootstrap(self):
+    def _apply_backend(self):
         class TransferBackend(enum.Enum):
             DEFAULT = "default"
 
@@ -1012,6 +1034,29 @@ class UcmPDTest(unittest.TestCase):
         }
         with patch.dict(sys.modules, modules):
             backend.apply()
+        return modules
+
+    def test_only_shared_store_receivers_suppress_prompt_writeback(self):
+        modules = self._apply_backend()
+        send = modules[
+            "sglang.srt.disaggregation"
+        ].decode.DecodePreallocQueue._send_kv_metadata
+        for receiver, retry, expected in (
+            (object(), False, False),
+            (object.__new__(pd.UcmKVReceiver), False, True),
+            (object.__new__(pd.UcmKVReceiver), True, False),
+        ):
+            entry = SimpleNamespace(
+                req=SimpleNamespace(), kv_receiver=receiver, is_rebootstrap=retry
+            )
+            send(None, entry)
+            self.assertIs(getattr(entry.req, "_ucm_pd_stores_prompt", False), expected)
+
+    def test_tail_offload_follows_cache_and_holds_failed_bootstrap(self):
+        modules = self._apply_backend()
+        prefill = modules["sglang.srt.disaggregation"].prefill
+        mixin = prefill.SchedulerDisaggregationPrefillMixin
+        cache = mixin.cache_unfinished_disagg_prefill.__wrapped__
 
         sender = pd.UcmKVSender()
         sender.kv_mgr = self.manager

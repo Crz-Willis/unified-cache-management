@@ -275,7 +275,7 @@ class PatchSelectionTest(unittest.TestCase):
         ):
             patch_module.apply_all_patches()
 
-    def test_prefill_prefetch_with_layerwise_put(self):
+    def test_decode_prefetch_installed_only_on_opt_in(self):
         ns = types.SimpleNamespace
         entry = load_source("ucm/integration/sglang/patch/v0521/registry_patch.py")
         entry.__package__ = "_test_prefill_registry"
@@ -296,6 +296,7 @@ class PatchSelectionTest(unittest.TestCase):
         hooks = prefetch_hooks(prefill_prefetch=Mock())
         common = hooks.linker_prefetch.apply
         prefill = hooks.prefill_prefetch.apply
+        decode = hooks.decode_prefetch.apply
 
         class LayerWise:
             pass
@@ -356,9 +357,26 @@ class PatchSelectionTest(unittest.TestCase):
             disagg.disaggregation_mode = "decode"
             prefill.reset_mock()
             common.reset_mock()
-            create(ctx)
-            prefill.assert_not_called()
-            common.assert_not_called()
+            for mode, enabled in (
+                ("layer_wise", False),
+                ("prefetch", False),
+                ("prefetch", True),
+            ):
+                with self.subTest(mode=mode, decode_prefetch=enabled):
+                    cache.linker = Mock()
+                    args._ucm_linker_load_options = (mode, "timeout", enabled)
+                    create(ctx)
+                    result = object()
+                    self.assertIs(cache.linker.match(None, None, result), result)
+                    prefill.assert_not_called()
+                    if enabled:
+                        common.assert_called_once_with()
+                        decode.assert_called_once_with()
+                        cache.check_hicache_events()
+                        cache.linker.check_prefetch_events.assert_called_once_with()
+                    else:
+                        common.assert_not_called()
+                        decode.assert_not_called()
 
     def test_layerwise_linker_config_is_forwarded_to_server_args(self):
         linker_config = load_source(
@@ -404,14 +422,14 @@ class PatchSelectionTest(unittest.TestCase):
             parser = argparse.ArgumentParser()
             parser.add_argument("--unified-cache-external-linker-backend")
             server_args_module.add_cli_args_from_dataclass(parser, ServerArgs)
-            self.assertIn("prefetch_policy", parser.format_help())
+            self.assertIn("decode_prefetch", parser.format_help())
             self.assertNotIn("--linker-load-mode", parser._option_string_actions)
             args = ServerArgs.from_cli_args(cli)
             self.assertEqual(args._ucm_linker_config, config)
             self.assertEqual(
                 args._ucm_linker_load_options, ("layer_wise", "timeout", False)
             )
-            for key in ("load_mode", "prefetch_policy"):
+            for key in ("load_mode", "prefetch_policy", "decode_prefetch"):
                 config[key] = "invalid"
                 with self.assertRaisesRegex(ValueError, key):
                     ServerArgs.from_cli_args(cli)
@@ -450,6 +468,18 @@ class PatchSelectionTest(unittest.TestCase):
             ):
                 linker = factory.create_dynamic_linker(args, None, components=set())
             self.assertEqual(linker.extra_config, {"backend": 1})
+            self.assertFalse(hasattr(linker, "decode_prefetch"))
+            config["decode_prefetch"] = True
+            for role, radix in (("prefill", True), ("decode", True), ("decode", False)):
+                cli.disaggregation_mode = role
+                cli.disaggregation_decode_enable_radix_cache = radix
+                if role == "decode" and radix:
+                    self.assertTrue(
+                        ServerArgs.from_cli_args(cli)._ucm_linker_load_options[2]
+                    )
+                else:
+                    with self.assertRaisesRegex(ValueError, "decode_prefetch"):
+                        ServerArgs.from_cli_args(cli)
 
 
 if __name__ == "__main__":

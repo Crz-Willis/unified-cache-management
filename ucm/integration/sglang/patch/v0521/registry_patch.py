@@ -3,15 +3,31 @@
 from __future__ import annotations
 
 
+def _skip_decode_match(key, req, result):
+    return result
+
+
 def _install_prefetch(cache, linker, role) -> bool:
-    """Install Prefill hooks before constructing the wrapper."""
-    if linker.load_mode != "prefetch" or role == "decode":
+    """Select the role-specific backport before constructing the wrapper."""
+    if linker.load_mode != "prefetch":
+        return False
+    is_decode = role == "decode"
+    if is_decode and not linker.decode_prefetch:
         return False
 
-    from . import linker_prefetch, prefill_prefetch
+    from . import linker_prefetch
 
-    prefill_prefetch.apply(cache, linker)
+    # Validate Prefill before patching the shared wrapper.
+    if not is_decode:
+        from . import prefill_prefetch
+
+        prefill_prefetch.apply(cache, linker)
+
     linker_prefetch.apply()
+    if is_decode:
+        from . import decode_prefetch
+
+        decode_prefetch.apply()
     return True
 
 
@@ -79,12 +95,16 @@ def apply() -> None:
             components=set(cache.components),
             forward_stream=forward_stream,
         )
-        linker.load_mode, linker.prefetch_policy = getattr(
-            server_args, "_ucm_linker_load_options", ("layer_wise", "timeout")
+        linker.load_mode, linker.prefetch_policy, linker.decode_prefetch = getattr(
+            server_args, "_ucm_linker_load_options", ("layer_wise", "timeout", False)
         )
         role = get_disagg().disaggregation_mode
         prefetch = _install_prefetch(cache, linker, role)
         cache.init_cache_linker(linker)
+        if role == "decode":
+            # SGLang v0.5.21 invokes linker.match on Decode without HiCache
+            # load_back, which would advertise a phantom host_hit_length.
+            cache.linker.match = _skip_decode_match
         counter = cache.linker.layer_done_counter
         kvcache = params.token_to_kv_pool_allocator.get_kvcache()
         kvcache.register_layer_transfer_counter(counter)

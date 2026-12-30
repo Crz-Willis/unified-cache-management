@@ -340,7 +340,7 @@ class PatchSelectionTest(unittest.TestCase):
             poll_put.assert_called_once()
             cache.linker.check_prefetch_events.assert_not_called()
 
-            args._ucm_linker_load_options = ("prefetch", "best_effort")
+            args._ucm_linker_load_options = ("prefetch", "best_effort", False)
             create(ctx)
             common.assert_called_once_with()
             prefill.assert_called_once_with(cache, linker)
@@ -404,7 +404,9 @@ class PatchSelectionTest(unittest.TestCase):
             self.assertNotIn("--linker-load-mode", parser._option_string_actions)
             args = ServerArgs.from_cli_args(cli)
             self.assertEqual(args._ucm_linker_config, config)
-            self.assertEqual(args._ucm_linker_load_options, ("layer_wise", "timeout"))
+            self.assertEqual(
+                args._ucm_linker_load_options, ("layer_wise", "timeout", False)
+            )
             for key in ("load_mode", "prefetch_policy"):
                 config[key] = "invalid"
                 with self.assertRaisesRegex(ValueError, key):
@@ -416,7 +418,7 @@ class PatchSelectionTest(unittest.TestCase):
             args = ServerArgs.from_cli_args(cli)
             self.assertEqual(args._ucm_linker_config, backend)
             self.assertEqual(
-                args._ucm_linker_load_options, ("prefetch", "wait_complete")
+                args._ucm_linker_load_options, ("prefetch", "wait_complete", False)
             )
             self.assertIs(cli.unified_cache_external_linker_config, config)
             factory = load_source(

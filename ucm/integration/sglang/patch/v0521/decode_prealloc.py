@@ -8,6 +8,8 @@ The function runs with the original decode module globals.
 from __future__ import annotations
 
 
+# Preserve the upstream layout so the scheduling diff stays reviewable.
+# fmt: off
 def pop_preallocated(
     self,
     rids_to_check: Optional[List[str]] = None,
@@ -128,6 +130,12 @@ def pop_preallocated(
         if not decode_req.waiting_for_input:
             continue
 
+        fallback = getattr(decode_req, "_ucm_prefetch_rejected", False)
+        if fallback and not self.tree_cache.check_prefetch_progress(
+            decode_req.req.cache_request_handle
+        ):
+            break
+
         if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
             break
 
@@ -180,8 +188,26 @@ def pop_preallocated(
             and not decode_req.is_rebootstrap
         )
         if use_decode_radix_cache:
-            # Match prefix against decode's radix cache.
-            prefix_match = self._match_prefix_and_lock(decode_req.req)
+            # SGLang #47919 caps both device and storage hits before locking.
+            fill_len = self._pre_alloc_fill_len(decode_req.req)
+            if uses_swa_tail_prealloc:
+                req = decode_req.req
+                cap = fill_len - self._swa_tail_len(fill_len)
+                result = match_prefix_for_req(
+                    self.tree_cache,
+                    req,
+                    req.origin_input_ids[:cap],
+                    cow_mamba=self.tree_cache.supports_mamba(),
+                    include_req=True,
+                )
+                req.lock_receipt = self.tree_cache.inc_lock_ref(
+                    result.last_device_node
+                ).to_dec_params()
+                prefix_match = self._build_decode_prefix_match(
+                    req, result, max_prefix_len=cap
+                )
+            else:
+                prefix_match = self._match_prefix_and_lock(decode_req.req)
             prefix_indices = prefix_match.prefix_indices
             # prefix_len: tokens already on device (L1 hit).
             # total_prefix_len: full prefix promised to prefill
@@ -190,22 +216,6 @@ def pop_preallocated(
             # gap is filled by HiCache loadback later.
             prefix_len = prefix_match.l1_prefix_len
             total_prefix_len = prefix_match.decode_prefix_len
-
-            fill_len = self._pre_alloc_fill_len(decode_req.req)
-
-            # Cap full-attention prefix reuse at the sliding-window start so
-            # the SWA window lands entirely in the fresh delta, keeping
-            # alloc_extend_swa_tail's tail->full mapping in range. Costs reuse
-            # of only the last ~window_size full-attention tokens.
-            if uses_swa_tail_prealloc and prefix_len > 0:
-                swa_prefix_cap = fill_len - self._swa_tail_len(fill_len)
-                if prefix_len > swa_prefix_cap:
-                    prefix_len = swa_prefix_cap
-                    prefix_indices = prefix_indices[:prefix_len]
-                    # Cap the prefill-committed prefix too: tokens past the
-                    # cap are not device-resident, so prefill must transfer
-                    # them.
-                    total_prefix_len = prefix_len
 
             # Decode transfers the SWA tail fresh, so retain only the
             # full-attention prefix lock needed for reuse.
@@ -296,6 +306,21 @@ def pop_preallocated(
                 failed_reqs.append(decode_req)
                 indices_to_remove.add(i)
                 continue
+        # SGLang #47919: advertise only the prefix accepted by the linker.
+        if prefix_match is not None and not fallback:
+            self._start_hicache_prefetch(decode_req.req, prefix_match)
+            total_prefix_len = prefix_match.decode_prefix_len
+            # A rejected peer may still own slots in the admission budget.
+            if (
+                not prefix_match.prefetch_registered
+                and not self.tree_cache.check_prefetch_progress(
+                    decode_req.req.cache_request_handle
+                )
+            ):
+                decode_req._ucm_prefetch_rejected = True
+                if prefix_len:
+                    self._release_matched_prefix_lock(decode_req.req)
+                break
         dst_kv_indices = self._pre_alloc(
             decode_req.req,
             prefix_indices,
@@ -303,12 +328,13 @@ def pop_preallocated(
             total_prefix_len,
         )
         decode_req.prefix_match = prefix_match
-        if self.scheduler.enable_decode_hicache:
-            self._start_hicache_prefetch(decode_req.req, prefix_match)
         hisparse_req_budget -= 1
         # Recompute from actual pool state for the next queue entry.
         # This accounts for page rounding and newly locked evictable cache.
-        if prefix_match is not None:
+        if (
+            prefix_match is not None
+            and not self.scheduler.enable_decode_linker_prefetch
+        ):
             reserved_restore_tokens += prefix_match.restore_token_count
         full_allocatable_tokens = self._allocatable_token_budgets(
             retractable_tokens=retractable_tokens,
@@ -499,3 +525,4 @@ def pop_preallocated(
     ]
 
     return preallocated_reqs, failed_reqs
+# fmt: on

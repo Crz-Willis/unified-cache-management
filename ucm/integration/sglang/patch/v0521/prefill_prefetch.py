@@ -1,7 +1,7 @@
 """Backport the Prefill admission guard from SGLang #45600.
 
 Set "load_mode": "prefetch" in --unified-cache-external-linker-config on
-Prefill workers (PP=1).
+Prefill workers (PP=1). Decode uses the separate decode_prefetch option.
 """
 
 from __future__ import annotations

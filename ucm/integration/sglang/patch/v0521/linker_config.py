@@ -22,6 +22,7 @@ def apply():
             action.help += (
                 " load_mode: layer_wise (default) or prefetch (PP=1)."
                 " prefetch_policy: best_effort, wait_complete, or timeout (default)."
+                " Set decode_prefetch=true for Decode radix restoration."
             )
 
     @wraps(original)
@@ -36,11 +37,23 @@ def apply():
             raise ValueError(f"Invalid linker load_mode: {mode!r}.")
         if policy not in ("best_effort", "wait_complete", "timeout"):
             raise ValueError(f"Invalid linker prefetch_policy: {policy!r}.")
-
+        decode = backend.pop("decode_prefetch", False)
+        if not isinstance(decode, bool):
+            raise ValueError(f"Invalid linker decode_prefetch: {decode!r}.")
+        if decode and not (
+            args.unified_cache_external_linker_backend == "dynamic"
+            and args.enable_unified_cache_external_linker
+            and args.disaggregation_mode == "decode"
+            and args.disaggregation_decode_enable_radix_cache
+            and mode == "prefetch"
+        ):
+            raise ValueError(
+                "decode_prefetch requires Decode with radix cache, dynamic external linker and load_mode=prefetch"
+            )
         args = copy.copy(args)
         args.unified_cache_external_linker_config = backend
         result = original(cls, args)
-        result._ucm_linker_load_options = (mode, policy)
+        result._ucm_linker_load_options = (mode, policy, decode)
         return result
 
     from_cli_args._ucm_prefetch_options = True

@@ -24,11 +24,19 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
+class _RestoredPrefix:
+    node: object
+    lock: object
+    indices: torch.Tensor
+
+
+@dataclass
 class _ExternalPrefetch:
     key: RadixKey
     anchor: object
     anchor_lock: object
     prefix: torch.Tensor
+    for_decode: bool
     component_transfers: list[tuple[TreeComponent, PoolTransfer]] = field(
         default_factory=list
     )
@@ -36,6 +44,8 @@ class _ExternalPrefetch:
     wait_started: float | None = None
     future: Future[bool] | None = None
     discard: bool = False
+    done: bool = False
+    restored: _RestoredPrefix | None = None
 
 
 def _min(cache, values):
@@ -58,23 +68,31 @@ def _is_virtual_node(node) -> bool:
     return virtual_type is not None and isinstance(node, virtual_type)
 
 
-def _prefetch(wrapper, req):
+def _prefetch(wrapper, req, max_prefix_len=None, *, swa_tail_len=0):
     """Return the number of tokens accepted on every rank."""
     cache = wrapper.cache
     if cache.disable or req.positional_embed_overrides is not None:
         return 0
     request = req.cache_request_handle
-    for previous in wrapper._ucm_prefetches:
-        if previous.rid == request.rid and previous != request:
-            _cancel_prefetch(wrapper, previous)
+    prefill = getattr(cache, "_ucm_prefill_prefetch", False) is True
+    if prefill:
+        for previous in wrapper._ucm_prefetches:
+            if previous.rid == request.rid and previous != request:
+                _cancel_prefetch(wrapper, previous)
     if request in wrapper._ucm_prefetches:
         return 0
 
     page_size = cache.page_size
-    req.init_next_round_input(cache, cow_mamba=False)
-    token_ids = req.full_untruncated_fill_ids
-    max_prefix_len = req._compute_max_prefix_len(len(token_ids))
-    if wrapper._skip_swa:
+    if prefill:
+        req.init_next_round_input(cache, cow_mamba=False)
+        token_ids = req.full_untruncated_fill_ids
+    else:
+        token_ids = req.origin_input_ids
+    request_limit = req._compute_max_prefix_len(len(token_ids))
+    max_prefix_len = (
+        request_limit if max_prefix_len is None else min(request_limit, max_prefix_len)
+    )
+    if prefill and wrapper._skip_swa:
         max_prefix_len = min(
             max_prefix_len, max(0, len(token_ids) - cache.swa_reprefill_tail_tokens())
         )
@@ -107,6 +125,14 @@ def _prefetch(wrapper, req):
         logger.exception("UCM linker prefetch lookup failed for %s", req.rid)
         hits = []
 
+    if swa_tail_len:
+        # Keep the fresh PD window free. Intersect affordable hits across ranks
+        # in the existing prefix reduction before allocating any private slots.
+        available = cache.token_to_kv_pool_allocator.swa_available_size() // page_size
+        spare = available - (swa_tail_len + page_size - 1) // page_size
+        window = next(len(t.keys) for t in lookups if t.name == PoolName.SWA)
+        hits = [n for n in hits if min(n, window) <= spare]
+
     pages = wrapper._sync_restorable_prefix(
         hits, num_pages=len(hashes), device_hit_pages=0
     )
@@ -115,11 +141,16 @@ def _prefetch(wrapper, req):
 
     anchor_lock = cache.inc_lock_ref(anchor).to_dec_params()
     state = _ExternalPrefetch(
-        key[: start + pages * page_size], anchor, anchor_lock, prefix
+        key[: start + pages * page_size],
+        anchor,
+        anchor_lock,
+        prefix,
+        for_decode=not prefill,
     )
-    state.timeout_s = (
-        cache.prefetch_timeout_base + len(hashes) * cache.prefetch_timeout_per_page
-    )
+    if prefill:
+        state.timeout_s = (
+            cache.prefetch_timeout_base + len(hashes) * cache.prefetch_timeout_per_page
+        )
     try:
         for component in wrapper._components:
             transfer = component.build_external_linker_transfer(
@@ -146,9 +177,12 @@ def _prefetch(wrapper, req):
 def _check_prefetch_progress(wrapper, request):
     """Keep requests out of admission while private slots are in flight."""
     state = wrapper._ucm_prefetches.get(request)
-    if state is None:
+    if state is None or state.done:
         return True
     cache = wrapper.cache
+    # Decode has already advertised the prefix and cannot abandon the read.
+    if state.for_decode:
+        return False
     if state.discard:
         return True
     policy = cache.prefetch_stop_policy
@@ -168,7 +202,11 @@ def _check_prefetch_progress(wrapper, request):
 
 
 def _check_prefetch_events(wrapper, *, synchronize=True):
-    pending = list(wrapper._ucm_prefetches.items())
+    pending = [
+        (request, state)
+        for request, state in wrapper._ucm_prefetches.items()
+        if not state.done
+    ]
     if not pending:
         return
     verdicts = []
@@ -252,21 +290,45 @@ def _finish_prefetch(wrapper, request, *, publish):
                 len(state.key),
             )
         else:
-            _publish(wrapper, state)
+            node = _publish(wrapper, state)
             start = len(state.prefix)
-            cache.prefetch_loaded_tokens_by_reqid[request] = len(state.key) - start
-            cache.prefetch_loaded_storage_start_by_reqid[request] = start
+            if not state.for_decode:
+                cache.prefetch_loaded_tokens_by_reqid[request] = len(state.key) - start
+                cache.prefetch_loaded_storage_start_by_reqid[request] = start
+                return
+            indices = cache.tree_core.collect_full_device_indices(node, state.anchor)
+            assert len(indices) == len(state.key) - start
+            state.restored = _RestoredPrefix(
+                node, cache.inc_lock_ref(node).to_dec_params(), indices
+            )
     finally:
         cache.dec_lock_ref(state.anchor, state.anchor_lock)
+    state.component_transfers.clear()
+    state.done = True
+    if state.for_decode and not state.discard:
+        wrapper._ucm_prefetches[request] = state
 
 
 def _cancel_prefetch(wrapper, request):
     state = wrapper._ucm_prefetches.get(request)
     if state is None:
         return
-    state.discard = True
-    if state.future is not None:
-        state.future.cancel()
+    if not state.done:
+        state.discard = True
+        if state.future is not None:
+            state.future.cancel()
+        return
+    wrapper._ucm_prefetches.pop(request)
+    restored = state.restored
+    if restored is not None:
+        wrapper.cache.dec_lock_ref(restored.node, restored.lock)
+
+
+def _take_prefetched_prefix(wrapper, request):
+    state = wrapper._ucm_prefetches.get(request)
+    if state is not None and state.done:
+        return wrapper._ucm_prefetches.pop(request).restored
+    return None
 
 
 def _prefetch_size(wrapper, pool):
@@ -307,7 +369,7 @@ def apply():
             # Closing a single worker must not enter attention collectives.
             self.check_prefetch_events(synchronize=resetting)
             if resetting and self._ucm_prefetches:
-                raise RuntimeError("Cannot reset UCM with active prefetch I/O")
+                raise RuntimeError("Cannot reset UCM PD with active prefetch I/O")
 
         return finish
 
@@ -364,6 +426,7 @@ def apply():
     wrapper.check_prefetch_progress = _check_prefetch_progress
     wrapper.check_prefetch_events = _check_prefetch_events
     wrapper._finish_prefetch = _finish_prefetch
+    wrapper.take_prefetched_prefix = _take_prefetched_prefix
     wrapper.prefetch_size = _prefetch_size
     wrapper.cancel_prefetch = _cancel_prefetch
     UnifiedRadixCache.release_aborted_request = release_aborted_request

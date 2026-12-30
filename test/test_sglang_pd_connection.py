@@ -1053,7 +1053,7 @@ class UcmPDTest(unittest.TestCase):
         tail.set_result(True)
         self.assertEqual(self.manager._poll_prefill(self.room, room), poll.Failed)
 
-    def _apply_backend(self):
+    def _apply_backend(self, hooks=None):
         class TransferBackend(enum.Enum):
             DEFAULT = "default"
 
@@ -1086,7 +1086,9 @@ class UcmPDTest(unittest.TestCase):
                 int=int,
                 distributed=SimpleNamespace(get_world_size=lambda group: 1),
             ),
-            "sglang.srt.arg_groups": SimpleNamespace(choices=Mock()),
+            "sglang.srt.arg_groups": SimpleNamespace(
+                choices=Mock(), model_hook=Mock(), resolution_hooks=hooks or Mock()
+            ),
             "sglang.srt.disaggregation": SimpleNamespace(
                 decode=Mock(), prefill=prefill, utils=utils
             ),
@@ -1109,6 +1111,34 @@ class UcmPDTest(unittest.TestCase):
         with patch.dict(sys.modules, modules):
             backend.apply()
         return modules
+
+    def test_layer_split_override_is_local_to_model_resolution(self):
+        hooks = Mock()
+        modules = self._apply_backend(hooks)
+        hook = hooks.register_resolution_hook.return_value.call_args.args[0]
+        args = SimpleNamespace(
+            enable_dsa_cache_layer_split=True,
+            disaggregation_transfer_backend="ucm",
+            _resolved_overrides=[],
+        )
+        modules["sglang.srt.arg_groups"].model_hook.resolving_view.side_effect = (
+            lambda arg: arg
+        )
+
+        def validate(arg):
+            self.assertEqual(
+                arg._resolved_overrides[-1][1]["disaggregation_transfer_backend"],
+                "mooncake",
+            )
+            arg._resolved_overrides.append(("native", {"other": True}))
+            raise ValueError("unsupported PP")
+
+        with self.assertRaisesRegex(ValueError, "unsupported PP"):
+            hook(args, validate)
+        self.assertEqual(args._resolved_overrides, [("native", {"other": True})])
+        self.assertEqual(args.disaggregation_transfer_backend, "ucm")
+        args.enable_dsa_cache_layer_split = False
+        hook(args, lambda arg: self.assertEqual(len(arg._resolved_overrides), 1))
 
     def test_only_shared_store_receivers_suppress_prompt_writeback(self):
         modules = self._apply_backend()
@@ -1613,6 +1643,47 @@ class UcmPDTest(unittest.TestCase):
         self.assertEqual(owner_queries, [(0, 0, 0, 0), (0, 1, 0, 0)])
         self.assertEqual(mla_mgr.decode_rooms[9].expected_cp_ranks, {0, 1})
         self.assertEqual(mla_handshakes[0][3]["cp_count"], 2)
+
+        receiver.prefill_info.enable_dsa_cache_layer_split = True
+        receiver.prefill_info.attn_tp_size = 1
+        receiver.init(0)
+        receiver.send_metadata([0, 1, 2], aux_index=0, decode_prefix_len=0)
+        self.assertEqual(mla_mgr.decode_rooms[9].split_parts, {})
+
+    def test_layer_split_waits_for_all_writers_and_loads_each_page_once(self):
+        mgr, room = self.manager, self.room
+        state = mgr.decode_rooms[room] = pd._DecodeRoom(
+            np.arange(128).reshape(2, 64), 0, expected_cp_ranks={0, 1}, split_parts={}
+        )
+        mgr._write_aux = Mock()
+        mgr.linker = Mock()
+        mgr.linker.prefetch.side_effect = lambda _: _done_future(True)
+        for chunk, first in enumerate((1, 0)):
+            kind = b"KV_DONE" if chunk else b"KV_CHUNK_READY"
+            for rank in (first, first, 1 - first):
+                msg = dict(cp_rank=rank, chunk=chunk, start=chunk, keys=[str(chunk)])
+                mgr._handle_decode(
+                    kind, room, msg, [b"aux"] if chunk and not rank else []
+                )
+                if rank == first:
+                    self.assertEqual(mgr.linker.prefetch.call_count, chunk)
+                    self.assertNotEqual(mgr._poll_decode(room), poll.Success)
+            self.assertEqual(mgr.linker.prefetch.call_count, chunk + 1)
+        self.assertEqual(mgr._poll_decode(room), poll.Success)
+        mgr._write_aux.assert_called_once_with(0, [b"aux"])
+        self.assertFalse(state.split_parts)
+
+    def test_layer_split_rejects_conflicting_keys(self):
+        mgr, room = self.manager, self.room
+        mgr.decode_rooms[room] = pd._DecodeRoom(
+            np.arange(64).reshape(1, 64), 0, expected_cp_ranks={0, 1}, split_parts={}
+        )
+        msg = dict(cp_rank=0, chunk=0, start=0, keys=["a"])
+        mgr._handle_decode(b"KV_CHUNK_READY", room, msg, [])
+        with self.assertRaisesRegex(ValueError, "Inconsistent layer-split"):
+            mgr._handle_decode(
+                b"KV_CHUNK_READY", room, dict(msg, cp_rank=1, keys=["b"]), []
+            )
 
     def test_multi_cp_empty_shards_skip_non_final_and_enforce_cp_count_and_aux(self):
         # R1: Prefill rejects handshake when cp_count mismatches local CP transfer config.

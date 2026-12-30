@@ -31,7 +31,7 @@ def _patch_cache_lifecycle(UnifiedCacheLinkerWrapper, UnifiedRadixCache):
 
 def apply():
     import torch
-    from sglang.srt.arg_groups import choices
+    from sglang.srt.arg_groups import choices, model_hook, resolution_hooks
     from sglang.srt.disaggregation import decode, prefill, utils
     from sglang.srt.disaggregation.base import KVPoll
     from sglang.srt.disaggregation.utils import DisaggregationMode
@@ -58,6 +58,28 @@ def apply():
 
     utils.TransferBackend._missing_ = classmethod(missing)
     choices.add_disagg_transfer_backend_choices(["ucm"])
+
+    @resolution_hooks.register_resolution_hook("handle_model_specific_adjustments")
+    def allow_ucm_layer_split(server_args, previous):
+        cfg = model_hook.resolving_view(server_args)
+        if (
+            not cfg.enable_dsa_cache_layer_split
+            or cfg.disaggregation_transfer_backend != "ucm"
+        ):
+            return previous(server_args)
+
+        # The native DSA check allows only Mooncake. Scope its all-CP capability
+        # to this resolution step, retaining all other model checks and overrides.
+        overrides = server_args._resolved_overrides
+        index = len(overrides)
+        overrides.append(
+            ("ucm_layer_split", {"disaggregation_transfer_backend": "mooncake"})
+        )
+        try:
+            return previous(server_args)
+        finally:
+            del overrides[index]
+
     constructing_queue = ContextVar("ucm_pd_constructing_queue", default=None)
 
     def make_args():

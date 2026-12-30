@@ -213,6 +213,8 @@ class _DecodeRoom:
     aux_index: int
     state_slots: dict[PoolName, torch.Tensor] = field(default_factory=dict)
     expected_cp_ranks: set[int] = field(default_factory=lambda: {0})
+    # Layer-split senders write different layers of the same logical pages.
+    split_parts: dict[int, dict[int, tuple]] | None = None
     chunks: dict[tuple[int, int], Future] = field(default_factory=dict)
     ranges: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)
     total_chunks: dict[int, int] = field(default_factory=dict)
@@ -375,14 +377,31 @@ class UcmKVManager(CommonKVManager):
             return
         cp_rank = int(message.get("cp_rank", 0))
         chunk, start, keys = message["chunk"], message["start"], message["keys"]
-        chunk_key = (cp_rank, chunk)
-        if chunk_key in state.chunks:
-            return
         if cp_rank not in state.expected_cp_ranks:
             raise ValueError(f"Unexpected UCM PD CP rank {cp_rank}")
+        split = state.split_parts is not None
+        chunk_key = (0 if split else cp_rank, chunk)
+        if chunk_key in state.chunks:
+            return
         end = start + len(keys)
         if chunk < 0 or start < 0 or end > len(state.slots):
             raise ValueError("UCM PD chunk is outside its allocated page range")
+        if split:
+            parts = state.split_parts.setdefault(chunk, {})
+            if cp_rank in parts:
+                return
+            if parts:
+                other_kind, other, _ = next(iter(parts.values()))
+                if (kind, start, keys) != (other_kind, other["start"], other["keys"]):
+                    raise ValueError("Inconsistent layer-split chunk metadata")
+            if cp_rank and aux:
+                raise ValueError("Unexpected layer-split metadata from non-owner")
+            parts[cp_rank] = (kind, message, aux)
+            if parts.keys() != state.expected_cp_ranks:
+                return
+            # Submit a single read using the metadata owner after all writers finish.
+            _, message, aux = state.split_parts.pop(chunk)[0]
+            cp_rank = 0
         if start < end and any(
             start < right and left < end
             for left, right in state.ranges.values()
@@ -702,7 +721,8 @@ class UcmKVManager(CommonKVManager):
                 return KVPoll.Failed
         if (
             not pending
-            and set(state.total_chunks) == state.expected_cp_ranks
+            and set(state.total_chunks)
+            == ({0} if state.split_parts is not None else state.expected_cp_ranks)
             and len(state.chunks) == sum(state.total_chunks.values())
         ):
             expected_keys = {
@@ -855,7 +875,14 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
         if (
             info.pp_size != self.kv_mgr.pp_size
             or not self.target_cp_ranks
-            or info.enable_dsa_cache_layer_split
+            or (
+                info.enable_dsa_cache_layer_split
+                and (
+                    not self.kv_mgr.is_mla_backend
+                    or info.attn_tp_size != 1
+                    or 0 not in self.target_cp_ranks
+                )
+            )
             or (
                 not self.kv_mgr.is_mla_backend
                 and info.attn_tp_size != self.kv_mgr.attn_tp_size
@@ -892,6 +919,9 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
                     for pool, pages in state_pages.items()
                 },
                 expected_cp_ranks=set(self.target_cp_ranks),
+                split_parts=(
+                    {} if self.prefill_info.enable_dsa_cache_layer_split else None
+                ),
             )
             controls = [
                 (info["rank_ip"], info["rank_port"]) for info in self.bootstrap_infos

@@ -97,8 +97,9 @@ def maybe_offload_tail(scheduler, req) -> None:
     if state is None:
         state = mgr.prefill_rooms[room] = _PrefillRoom()
     # Bootstrap completion can revisit the same final prefill result.
-    if state.tail_offload_future is not None:
+    if state.tail_attempted:
         return
+    state.tail_attempted = True
     try:
         start = end - end % page_size
         tail_start_indices = scheduler.req_to_token_pool.req_to_token[
@@ -118,6 +119,7 @@ def maybe_offload_tail(scheduler, req) -> None:
         if future is None:
             raise RuntimeError("tail offload was not queued")
     except Exception as error:
+        mgr.write_tracker.record_missing_tail()
         reason = f"UCM PD tail offload submission failed room={room}: {error}"
         logger.exception("%s", reason)
         mgr._abort_prefill(room, reason)
@@ -167,6 +169,7 @@ class _PrefillRoom:
     required_subscribers: int = 0
     published: int = 0
     aborted: bool = False
+    tail_attempted: bool = False
     # Held here until add_transfer_request() transfers ownership to the final chunk.
     tail_offload_future: Future | None = None
 

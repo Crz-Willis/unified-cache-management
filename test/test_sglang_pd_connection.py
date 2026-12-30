@@ -289,6 +289,8 @@ class UcmPDTest(unittest.TestCase):
         )
         wrapper = SimpleNamespace(
             cache_linker=linker,
+            num_completed_offloads=lambda: 0,
+            take_completed_offloads=lambda count: [],
             commit_completed_offloads=lambda successes: None,
             pending_offloads=[],
         )
@@ -804,19 +806,91 @@ class UcmPDTest(unittest.TestCase):
         cache.release_host_resources.__wrapped__.assert_called_once_with(cache)
 
     def test_tail_enqueue_failure_aborts_room_instead_of_raising(self):
+        self._patch_linker()
+        mgr, sender, wrapper, _, _, sent = self._make_tp_rank(0)
+        mgr.prefill_rooms[self.room] = pd._PrefillRoom(
+            subscribers={("127.0.0.1", 6000)}
+        )
+        with patch.object(mgr.linker, "_expand", return_value=[]):
+            self._offload_tail(sender, 65, 1)
+        state = mgr.prefill_rooms[self.room]
+        self.assertIsNone(state.tail_offload_future)
+        self.assertTrue(state.aborted)
+        self.assertIn("tail offload was not queued", sent[0][3]["reason"])
+        self.assertEqual(sent[0][1], b"ABORT")
+        self.assertEqual(mgr._poll_prefill(self.room, state), poll.Failed)
+        self.assertEqual(wrapper.num_completed_offloads(), 1)
+        mgr.linker.reset()
+        self.assertEqual(wrapper.num_completed_offloads(), 0)
+
+    def test_missing_tail_does_not_shift_peer_or_later_tree_writes(self):
+        self._patch_linker()
+        ready = {"A", "pd_tmp_1_tail", "B", "C"}
+        m0, s0, w0, _, tree0, _ = self._make_tp_rank(
+            0, ready_tasks=ready, wait_fail={"B"}
+        )
+        m1, s1, w1, _, tree1, _ = self._make_tp_rank(1, ready_tasks=ready)
+        for w in (w0, w1):
+            w.offload_node(10, [pool_transfer(pool_name.KV, keys=["A"])])
+        with patch.object(m0.linker, "_record_transfer_events", side_effect=OSError):
+            self._offload_tail(s0, 65, 1)
+            self._offload_tail(s0, 65, 1)  # Bootstrap reentry must not add a gap.
+        self._offload_tail(s1, 65, 1)
+        for sender in (s0, s1):
+            sender.send([0, 1], num_kv_tokens=65)
+        self.assertEqual(s0.poll_after_failure(), poll.Failed)
+        self.assertEqual(s1.poll_after_failure(), poll.Transferring)
+        for w in (w0, w1):
+            w.offload_node(20, [pool_transfer(pool_name.KV, keys=["B"])])
+            w.offload_node(30, [pool_transfer(pool_name.KV, keys=["C"])])
+        self.assertEqual(self._settle_pair(m0, w0, m1, w1, 1), [True])
+        self.assertEqual(w0.take_completed_offloads(finish_count=0), [])
+        self.assertEqual(self._settle_pair(m0, w0, m1, w1, 1), [False])
+        self.assertEqual(s1.poll_after_failure(), poll.Failed)
+        self.assertEqual(self._settle_pair(m0, w0, m1, w1, 2), [False, True])
+        self.assertEqual(tree0, [([10], 10, True), ([20], 20, False), ([30], 30, True)])
+        self.assertEqual(tree1, tree0)
+        for w in (w0, w1):
+            self.assertFalse(w.pending_offloads)
+            self.assertEqual(w.num_completed_offloads(), 0)
+
+    def test_layerwise_missing_tails_preserve_following_receipt(self):
+        linker = object.__new__(linker_module.UcmLayerWiseLinker)
+        linker.offload = Mock(return_value=True)
+        linker._offload_results = queue.Queue()
+        wrapper = _make_wrapper_cls()(Mock(), linker)
+        tracker = tracker_module.OffloadWriteTracker(wrapper).attach()
+        tracker.record_missing_tail()
+        tracker.record_missing_tail()
+        wrapper.offload_node(10, [pool_transfer(pool_name.KV, keys=["A"])])
+        pending = tracker.wait_keys(["A"])
+        receipt = _done_future()
+        linker._offload_results.put((True, receipt))
+        for _ in range(2):
+            self.assertEqual(wrapper.num_completed_offloads(), 1)
+            self.assertEqual(linker.take_offload_results(count=1), [(False, None)])
+            wrapper.commit_completed_offloads([False])
+            self.assertFalse(pending.done())
+        self.assertEqual(linker.take_offload_results(1), [(True, receipt)])
+        wrapper.commit_completed_offloads([True])
+        self.assertTrue(pending.result(timeout=1))
+
+    def test_async_tail_failure_aborts_room(self):
         mgr, sender, _, _, sent = self._make_prefill_sender(
             page_hashes=["h0"], num_kv_indices=2
         )
         mgr.failure_lock = self.manager.failure_lock
         mgr.failure_records = {}
-        mgr.write_tracker.submit_offload = lambda transfers: None
+        future = Future()
+        mgr.write_tracker.submit_offload = lambda transfers: future
         self._offload_tail(sender, 65, 1)
+        sender.send([0, 1], num_kv_tokens=65)
         state = mgr.prefill_rooms[self.room]
-        self.assertIsNone(state.tail_offload_future)
-        self.assertTrue(state.aborted)
-        self.assertIn("tail offload was not queued", mgr.failure_records[self.room])
-        self.assertEqual(sent[0][1], b"ABORT")
+        self.assertEqual(mgr._poll_prefill(self.room, state), poll.Transferring)
+        future.set_result(False)
         self.assertEqual(mgr._poll_prefill(self.room, state), poll.Failed)
+        self.assertTrue(state.aborted)
+        self.assertEqual(sent[0][1], b"ABORT")
 
     def test_sender_delegates_filtered_shard_before_registering_writes(self):
         mgr, sender, submitted, waits, sent = self._make_prefill_sender(

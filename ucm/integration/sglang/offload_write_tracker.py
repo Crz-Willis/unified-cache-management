@@ -25,16 +25,20 @@ class OffloadWriteTracker:
         ] = deque()
         self._inflight_keys: dict[tuple[PoolName, str], set[Future[bool]]] = {}
         self._last_enqueued_receipt: Future[bool] | None = None
+        # Position each missing tail by the number of real writes preceding it.
+        self._committed = 0
+        self._missing_tails: deque[int] = deque()
         self._attached = False
         self._closed = False
 
     def attach(self) -> OffloadWriteTracker:
-        """Hook linker offload/reset/close and wrapper commit_completed_offloads."""
+        """Track writes and present the same logical offload FIFO on every rank."""
         if self._attached:
             return self
         linker = self._linker
         wrapper = self._wrapper
         original_offload = linker.offload
+        original_count = wrapper.num_completed_offloads
         original_commit = wrapper.commit_completed_offloads
         original_reset = linker.reset
         original_close = linker.close
@@ -46,8 +50,41 @@ class OffloadWriteTracker:
                 self._record_enqueued(transfers)
             return queued
 
+        @wraps(original_count)
+        def tracked_count() -> int:
+            if not self._missing_tails:
+                return original_count()
+            # Stop before a gap, then settle just that slot via the existing MIN.
+            preceding = self._missing_tails[0] - self._committed
+            return min(preceding, original_count()) if preceding else 1
+
+        # LayerWise bypasses the wrapper to retain each real write's receipt.
+        if hasattr(linker, "take_offload_results"):
+            take_results = linker.take_offload_results
+
+            @wraps(take_results)
+            def tracked_results(count):
+                if count and self._missing_tail_at_head():
+                    return [(False, None)]
+                return take_results(count)
+
+            linker.take_offload_results = tracked_results
+        else:
+            take_offloads = wrapper.take_completed_offloads
+
+            @wraps(take_offloads)
+            def tracked_offloads(finish_count):
+                if finish_count and self._missing_tail_at_head():
+                    return [False]
+                return take_offloads(finish_count)
+
+            wrapper.take_completed_offloads = tracked_offloads
+
         @wraps(original_commit)
         def tracked_commit(successes: Sequence[bool]) -> None:
+            if successes and self._missing_tail_at_head():
+                self._missing_tails.popleft()
+                return
             original_commit(successes)
             for success in successes:
                 self._settle_next(bool(success))
@@ -67,11 +104,22 @@ class OffloadWriteTracker:
                 self.close()
 
         linker.offload = tracked_offload
+        wrapper.num_completed_offloads = tracked_count
         wrapper.commit_completed_offloads = tracked_commit
         linker.reset = tracked_reset
         linker.close = tracked_close
         self._attached = True
         return self
+
+    def _missing_tail_at_head(self) -> bool:
+        return bool(self._missing_tails) and self._missing_tails[0] == self._committed
+
+    def record_missing_tail(self) -> None:
+        """Reserve a missing tail slot on this rank to keep cross-rank FIFO aligned."""
+        with self._lock:
+            if self._closed:
+                return
+            self._missing_tails.append(self._committed + len(self._fifo))
 
     @staticmethod
     def _extract_pool_keys(
@@ -108,6 +156,7 @@ class OffloadWriteTracker:
             if not self._fifo:
                 return
             keys, receipt = self._fifo.popleft()
+            self._committed += 1
             if receipt is not None:
                 self._remove_inflight_keys(keys, receipt)
         if receipt is not None and not receipt.done():
@@ -119,6 +168,8 @@ class OffloadWriteTracker:
                 (keys, receipt) for keys, receipt in self._fifo if receipt is not None
             ]
             self._fifo.clear()
+            self._missing_tails.clear()
+            self._committed = 0
             for keys, receipt in remaining:
                 self._remove_inflight_keys(keys, receipt)
         for _, receipt in remaining:

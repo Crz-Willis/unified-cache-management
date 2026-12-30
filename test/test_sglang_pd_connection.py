@@ -289,6 +289,8 @@ class UcmPDTest(unittest.TestCase):
         )
         wrapper = SimpleNamespace(
             cache_linker=linker,
+            num_completed_offloads=lambda: 0,
+            take_completed_offloads=lambda count: [],
             commit_completed_offloads=lambda successes: None,
             pending_offloads=[],
         )
@@ -781,20 +783,190 @@ class UcmPDTest(unittest.TestCase):
         # Second poll sees done() == True, inspects result() == False, and fails.
         self.assertEqual(mgr._poll_decode(room), poll.Failed)
 
+    def test_pd_cache_lifecycle_waits_for_deferred_release(self):
+        backend = load_source(
+            "ucm/integration/sglang/patch/v0521/pd_backend_patch.py",
+            ContextVar=ContextVar,
+        )
+        mgr = self.manager
+        cache = SimpleNamespace(_ucm_pd_manager=mgr, release_host_resources=Mock())
+        wrapper = SimpleNamespace(cache=cache, reset=Mock())
+        scheduler = SimpleNamespace(
+            tree_cache=cache, is_fully_idle=Mock(return_value=True)
+        )
+        backend._patch_cache_lifecycle(scheduler, wrapper, cache)
+        self.assertFalse(scheduler.is_fully_idle(scheduler))
+        mgr.request_status.clear()
+        mgr.decode_rooms[self.room] = Mock()
+        self.assertFalse(scheduler.is_fully_idle(scheduler))
+        self.assertTrue(scheduler.is_fully_idle(scheduler, for_health_check=True))
+        mgr.decode_rooms.clear()
+        self.assertTrue(scheduler.is_fully_idle(scheduler))
+        mgr.prefill_rooms[self.room] = Mock()
+        wrapper.reset(wrapper)
+        self.assertFalse(mgr.prefill_rooms)
+        wrapper.reset.__wrapped__.assert_called_once_with(wrapper)
+        mgr._closed = False
+        mgr._zmq_ctx = Mock()
+        cache.release_host_resources(cache)
+        mgr._zmq_ctx.destroy.assert_called_once_with(linger=0)
+        cache.release_host_resources.__wrapped__.assert_called_once_with(cache)
+
+    def test_deferred_release_waits_for_peer_read_even_past_deadline(self):
+        backend = load_source("ucm/integration/sglang/patch/v0521/pd_backend_patch.py")
+        slow = Future()
+        slow.set_running_or_notify_cancel()
+        released = [[], []]
+        queues = []
+        for rank in range(2):
+            mgr = object.__new__(pd.UcmKVManager)
+            mgr.decode_rooms = {}
+            held = []
+            for room in (1, 2):
+                future = slow if rank and room == 1 else _done_future()
+                state = pd._DecodeRoom(slots=[], aux_index=0, chunks={(0, 0): future})
+                state.cancel_handoff()
+                mgr.decode_rooms[room] = state
+                req = SimpleNamespace(
+                    req=SimpleNamespace(bootstrap_room=room),
+                    kv_receiver=SimpleNamespace(kv_mgr=mgr),
+                )
+                held.append((req, 0, room, 1))  # expired local deadlines
+            queues.append(SimpleNamespace(_deferred_releases=held, gloo_group=rank))
+
+        def resolve(queue):
+            released[queue.gloo_group].extend(x[2] for x in queue._deferred_releases)
+            queue._deferred_releases = []
+
+        def reduce(ready, op, group):
+            self.assertEqual(op, "min")
+            if not slow.done():
+                self.assertEqual(ready.tolist(), [1 - group, 1])
+                ready[0] = 0
+
+        torch = SimpleNamespace(
+            tensor=lambda values, **kw: np.array(values, dtype=np.int32),
+            int32=np.int32,
+            distributed=SimpleNamespace(
+                get_world_size=lambda group: 2,
+                all_reduce=reduce,
+                ReduceOp=SimpleNamespace(MIN="min"),
+            ),
+        )
+        for queue in queues:
+            backend._resolve_ucm_releases(queue, resolve, torch)
+        self.assertEqual(released, [[2], [2]])
+        slow.set_result(False)
+        for queue in queues:
+            backend._resolve_ucm_releases(queue, resolve, torch)
+            self.assertFalse(queue._deferred_releases)
+        self.assertEqual(released, [[2, 1], [2, 1]])
+
     def test_tail_enqueue_failure_aborts_room_instead_of_raising(self):
+        self._patch_linker()
+        mgr, sender, wrapper, _, _, sent = self._make_tp_rank(0)
+        mgr.prefill_rooms[self.room] = pd._PrefillRoom(
+            subscribers={("127.0.0.1", 6000)}
+        )
+        with patch.object(mgr.linker, "_expand", return_value=[]):
+            self._offload_tail(sender, 65, 1)
+        state = mgr.prefill_rooms[self.room]
+        self.assertIsNone(state.tail_offload_future)
+        self.assertTrue(state.aborted)
+        self.assertIn("tail offload was not queued", sent[0][3]["reason"])
+        self.assertEqual(sent[0][1], b"ABORT")
+        self.assertEqual(mgr._poll_prefill(self.room, state), poll.Failed)
+        self.assertEqual(wrapper.num_completed_offloads(), 1)
+        mgr.linker.reset()
+        self.assertEqual(wrapper.num_completed_offloads(), 0)
+
+    def test_missing_tail_does_not_shift_peer_or_later_tree_writes(self):
+        self._patch_linker()
+        ready = {"A", "pd_tmp_1_tail", "B", "C"}
+        m0, s0, w0, _, tree0, _ = self._make_tp_rank(
+            0, ready_tasks=ready, wait_fail={"B"}
+        )
+        m1, s1, w1, _, tree1, _ = self._make_tp_rank(1, ready_tasks=ready)
+        for w in (w0, w1):
+            w.offload_node(10, [pool_transfer(pool_name.KV, keys=["A"])])
+        with patch.object(m0.linker, "_record_transfer_events", side_effect=OSError):
+            self._offload_tail(s0, 65, 1)
+            self._offload_tail(s0, 65, 1)  # Bootstrap reentry must not add a gap.
+        self._offload_tail(s1, 65, 1)
+        for sender in (s0, s1):
+            sender.send([0, 1], num_kv_tokens=65)
+        self.assertEqual(s0.poll_after_failure(), poll.Failed)
+        self.assertEqual(s1.poll_after_failure(), poll.Transferring)
+        for w in (w0, w1):
+            w.offload_node(20, [pool_transfer(pool_name.KV, keys=["B"])])
+            w.offload_node(30, [pool_transfer(pool_name.KV, keys=["C"])])
+        self.assertEqual(self._settle_pair(m0, w0, m1, w1, 1), [True])
+        self.assertEqual(w0.take_completed_offloads(finish_count=0), [])
+        self.assertEqual(self._settle_pair(m0, w0, m1, w1, 1), [False])
+        self.assertEqual(s1.poll_after_failure(), poll.Failed)
+        self.assertEqual(self._settle_pair(m0, w0, m1, w1, 2), [False, True])
+        self.assertEqual(tree0, [([10], 10, True), ([20], 20, False), ([30], 30, True)])
+        self.assertEqual(tree1, tree0)
+        for w in (w0, w1):
+            self.assertFalse(w.pending_offloads)
+            self.assertEqual(w.num_completed_offloads(), 0)
+
+    def test_tail_error_after_enqueue_drains_real_write_without_gap(self):
+        self._patch_linker()
+        ready = {"pd_tmp_1_tail"}
+        mgr, sender, wrapper, _, _, _ = self._make_tp_rank(0, ready_tasks=ready)
+        submit = wrapper.offload_tail
+
+        def fail_after_enqueue(transfers):
+            submit(transfers)
+            raise OSError("failed after queueing")
+
+        with patch.object(wrapper, "offload_tail", fail_after_enqueue):
+            self._offload_tail(sender, 65, 1)
+        self.assertEqual(sender.poll_after_failure(), poll.Bootstrapping)
+        mgr.linker._offload_queue.join()
+        self.assertEqual(wrapper.take_completed_offloads(1), [True])
+        wrapper.commit_completed_offloads([True])
+        self.assertEqual(sender.poll_after_failure(), poll.Failed)
+        self.assertEqual(wrapper.num_completed_offloads(), 0)
+
+    def test_layerwise_missing_tails_preserve_following_receipt(self):
+        linker = object.__new__(linker_module.UcmLayerWiseLinker)
+        linker.offload = Mock(return_value=True)
+        linker._offload_results = queue.Queue()
+        wrapper = _make_wrapper_cls()(Mock(), linker)
+        tracker = tracker_module.OffloadWriteTracker(wrapper).attach()
+        tracker.recover_failed_tail("pd_tmp_1_tail")
+        tracker.recover_failed_tail("pd_tmp_2_tail")
+        wrapper.offload_node(10, [pool_transfer(pool_name.KV, keys=["A"])])
+        pending = tracker.wait_keys(["A"])
+        receipt = _done_future()
+        linker._offload_results.put((True, receipt))
+        for _ in range(2):
+            self.assertEqual(wrapper.num_completed_offloads(), 1)
+            self.assertEqual(linker.take_offload_results(count=1), [(False, None)])
+            wrapper.commit_completed_offloads([False])
+            self.assertFalse(pending.done())
+        self.assertEqual(linker.take_offload_results(1), [(True, receipt)])
+        wrapper.commit_completed_offloads([True])
+        self.assertTrue(pending.result(timeout=1))
+
+    def test_async_tail_failure_aborts_room(self):
         mgr, sender, _, _, sent = self._make_prefill_sender(
             page_hashes=["h0"], num_kv_indices=2
         )
         mgr.failure_lock = self.manager.failure_lock
         mgr.failure_records = {}
-        mgr.write_tracker.submit_offload = lambda transfers: None
+        future = Future()
+        mgr.write_tracker.submit_offload = lambda transfers: future
         self._offload_tail(sender, 65, 1)
+        sender.send([0, 1], num_kv_tokens=65)
         state = mgr.prefill_rooms[self.room]
-        self.assertIsNone(state.tail_offload_future)
-        self.assertTrue(state.aborted)
-        self.assertIn("tail offload was not queued", mgr.failure_records[self.room])
-        self.assertEqual(sent[0][1], b"ABORT")
+        self.assertEqual(mgr._poll_prefill(self.room, state), poll.Transferring)
+        future.set_result(False)
         self.assertEqual(mgr._poll_prefill(self.room, state), poll.Failed)
+        self.assertTrue(state.aborted)
+        self.assertEqual(sent[0][1], b"ABORT")
 
     def test_sender_delegates_filtered_shard_before_registering_writes(self):
         mgr, sender, submitted, waits, sent = self._make_prefill_sender(
@@ -996,7 +1168,15 @@ class UcmPDTest(unittest.TestCase):
             ),
             "sglang.srt.disaggregation.base": SimpleNamespace(KVPoll=poll),
             "sglang.srt.disaggregation.utils": utils,
-            "sglang.srt.managers": SimpleNamespace(disagg_service=Mock()),
+            "sglang.srt.managers": SimpleNamespace(
+                disagg_service=Mock(), scheduler=Mock()
+            ),
+            "sglang.srt.mem_cache.unified_cache.unified_cache_linker": SimpleNamespace(
+                UnifiedCacheLinkerWrapper=Mock()
+            ),
+            "sglang.srt.mem_cache.unified_radix_cache": SimpleNamespace(
+                UnifiedRadixCache=Mock()
+            ),
             "sglang.srt.runtime_context": SimpleNamespace(
                 get_disagg=lambda: SimpleNamespace(
                     disaggregation_transfer_backend="ucm"

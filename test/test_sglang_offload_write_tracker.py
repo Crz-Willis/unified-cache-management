@@ -63,6 +63,11 @@ def _make_wrapper_cls():
                 )
             return queued
 
+        def num_completed_offloads(self):
+            return min(
+                self.cache_linker.num_completed_offloads(), len(self.pending_offloads)
+            )
+
         def take_completed_offloads(self, count):
             return [self.cache_linker.pop_completed_offload() for _ in range(count)]
 

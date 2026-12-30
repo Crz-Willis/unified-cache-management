@@ -6,13 +6,82 @@ from contextvars import ContextVar
 from functools import wraps
 
 
+def _resolve_ucm_releases(queue, original_resolve, torch):
+    held = queue._deferred_releases
+    # Failed transfers enter the queue in the same reduced poll order.
+    # Never let a local timeout recycle pages still owned by a running read.
+    ready = torch.tensor(
+        [
+            req.kv_receiver.kv_mgr.is_abort_release_safe(req.req.bootstrap_room, acks)
+            for req, _, _, acks in held
+        ],
+        dtype=torch.int32,
+        device="cpu",
+    )
+    if torch.distributed.get_world_size(queue.gloo_group) > 1:
+        torch.distributed.all_reduce(
+            ready, op=torch.distributed.ReduceOp.MIN, group=queue.gloo_group
+        )
+    release, waiting = [], []
+    for entry, done in zip(held, ready.tolist(), strict=True):
+        (release if done else waiting).append(entry)
+    if not release:
+        return
+    queue._deferred_releases = release
+    try:
+        return original_resolve(queue)
+    finally:
+        queue._deferred_releases.extend(waiting)
+
+
+def _patch_cache_lifecycle(scheduler_cls, UnifiedCacheLinkerWrapper, UnifiedRadixCache):
+    original_idle = scheduler_cls.is_fully_idle
+
+    @wraps(original_idle)
+    def is_fully_idle(scheduler, for_health_check=False, ignore_waiting=False):
+        idle = original_idle(
+            scheduler, for_health_check=for_health_check, ignore_waiting=ignore_waiting
+        )
+        if not idle or for_health_check:
+            return idle
+        # A failed transfer can leave the native queue before its KV is released.
+        manager = getattr(scheduler.tree_cache, "_ucm_pd_manager", None)
+        return manager is None or not (manager.request_status or manager.decode_rooms)
+
+    original_reset = UnifiedCacheLinkerWrapper.reset
+
+    @wraps(original_reset)
+    def reset(wrapper):
+        manager = getattr(wrapper.cache, "_ucm_pd_manager", None)
+        if manager is not None:
+            manager.prepare_reset()
+        return original_reset(wrapper)
+
+    original_release = UnifiedRadixCache.release_host_resources
+
+    @wraps(original_release)
+    def release_host_resources(cache):
+        manager = getattr(cache, "_ucm_pd_manager", None)
+        if manager is not None:
+            manager.teardown()
+        return original_release(cache)
+
+    scheduler_cls.is_fully_idle = is_fully_idle
+    UnifiedCacheLinkerWrapper.reset = reset
+    UnifiedRadixCache.release_host_resources = release_host_resources
+
+
 def apply():
     import torch
     from sglang.srt.arg_groups import choices
     from sglang.srt.disaggregation import decode, prefill, utils
     from sglang.srt.disaggregation.base import KVPoll
     from sglang.srt.disaggregation.utils import DisaggregationMode
-    from sglang.srt.managers import disagg_service
+    from sglang.srt.managers import disagg_service, scheduler
+    from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+        UnifiedCacheLinkerWrapper,
+    )
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
     from sglang.srt.runtime_context import get_disagg, get_memory
 
     from . import pd_conn, tail_offload_patch
@@ -135,6 +204,24 @@ def apply():
         "_retire_aborted_prefill_result",
     ):
         setattr(mixin, name, wrap_prefill_retirement(getattr(mixin, name)))
+
+    _patch_cache_lifecycle(
+        scheduler.Scheduler, UnifiedCacheLinkerWrapper, UnifiedRadixCache
+    )
+
+    original_resolve = decode.DecodeTransferQueue.resolve_deferred_releases
+
+    @wraps(original_resolve)
+    def resolve_deferred_releases(queue):
+        if (
+            not queue._deferred_releases
+            or get_disagg().disaggregation_transfer_backend != "ucm"
+        ):
+            return original_resolve(queue)
+
+        return _resolve_ucm_releases(queue, original_resolve, torch)
+
+    decode.DecodeTransferQueue.resolve_deferred_releases = resolve_deferred_releases
 
     original_poll = prefill.poll_and_all_reduce_attn_cp_tp_group
 
